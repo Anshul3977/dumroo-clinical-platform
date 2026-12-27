@@ -101,11 +101,10 @@ def _format_research_section(research: dict[str, Any]) -> list[str]:
         or duck_val < MIN_CELL_SIZE
         or pandas_val < MIN_CELL_SIZE
     ):
-        duck_display = "suppressed (< 10)"
-        pandas_display = "suppressed (< 10)"
+        duck_display = "suppressed for privacy"
+        pandas_display = "suppressed for privacy"
         note = (
-            "Counts are suppressed because at least one count is missing or "
-            "fewer than 10 patients."
+            "Counts are withheld when unavailable or when publication could reveal a small group."
         )
     else:
         duck_display = f"{duck_val:,}"

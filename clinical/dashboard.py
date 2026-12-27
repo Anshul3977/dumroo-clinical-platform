@@ -8,6 +8,7 @@ from pathlib import Path
 
 import duckdb
 
+from .funnel import visible_counts
 from .query_sql import research_count
 
 
@@ -32,7 +33,7 @@ def collect(db, table, identifiers):
             QUALIFY count(*) OVER (PARTITION BY id)=1
               AND (deathdate IS NULL OR calendar(deathdate) IS NOT NULL)""",
         "medications": """SELECT patient, min(calendar(start)) rx FROM raw_rows
-            WHERE generic(description)='metformin' OR (description IS NULL AND code='860975')
+            WHERE coalesce(generic(description), rx_generic(code))='metformin'
             GROUP BY patient""",
         "conditions": """SELECT DISTINCT patient FROM raw_rows
             WHERE code='44054006' AND calendar(start) IS NOT NULL""",
@@ -153,9 +154,17 @@ def scan(out, identifiers, build_id):
             raise PipelineError("Privacy scan failed. No output published.")
 
 
+def funnel_counts(audit, stats, count):
+    return visible_counts([audit['tables']['patients']['accepted'], stats['adult'],
+                           stats['diabetes'], count])
+
+
 def publish(out, audit, stats, identifiers, shift, count, pandas):
+    counts = funnel_counts(audit, stats, count)
+    withheld = counts[-1] is None
+
     def safe(n):
-        return n if n >= 10 else None
+        return n if not withheld and n >= 10 else None
 
     tables = [dict(table=t, **v) for t,v in audit['tables'].items()]
     rules = audit['rules']
@@ -178,16 +187,16 @@ def publish(out, audit, stats, identifiers, shift, count, pandas):
         dict(key='ingest', label='Ingest', rows=sum(t['input'] for t in tables), description='Source CSV rows'),
         dict(key='normalize', label='Normalize', rows=accepted, description='Rows passing validation'),
         dict(key='pseudonymize', label='Pseudonymize', rows=accepted, description='Rows linked by pseudonym'),
-        dict(key='query', label='Query', rows=safe(count), suppressed=count<10, description='Patients meeting the HbA1c criterion')]
-    funnel = [dict(key=k, label=l, count=safe(n), suppressed=n<10) for k,l,n in [
-        ('patients','All patients',audit['tables']['patients']['accepted']),
-        ('adult_metformin','Age 18+ at first metformin',stats['adult']),
-        ('diabetes','Diagnosed with diabetes',stats['diabetes']),
-        ('hba1c','Later HbA1c above 5.7%',count)]]
+        dict(key='query', label='Query', rows=safe(count), suppressed=withheld, description='Patients meeting the HbA1c criterion')]
+    funnel = [dict(key=k, label=l, count=n, suppressed=n is None) for n,(k,l) in zip(counts, [
+        ('patients','All patients'),
+        ('adult_metformin','Age 18+ at first metformin'),
+        ('diabetes','Diagnosed with diabetes'),
+        ('hba1c','Later HbA1c above 5.7%')])]
     raw = stats['raw']
     match = count == pandas == raw
     verification = dict(duckdb=safe(count), pandas=safe(pandas), raw_sql=safe(raw),
-                        match=match, verified=match, suppressed=min(count,pandas,raw)<10)
+                        match=match, verified=match, suppressed=withheld or min(count,pandas,raw)<10)
     plain, shifted = (stats['opposite'], count) if shift else (count, stats['opposite'])
     privacy = dict(method='HMAC-SHA256', salt_source='runtime',
                    replaced_fields=['Patient ID','Name','Address','Encounter ID'],
@@ -199,7 +208,7 @@ def publish(out, audit, stats, identifiers, shift, count, pandas):
                             hba1c_units=dict(exclusions=stats["exclusions"], before=stats['before'], after=stats['after'])),
                research=dict(funnel=funnel, verification=verification), privacy=privacy,
                date_shift=dict(output_shifted=shift, unshifted_count=safe(plain), shifted_count=safe(shifted),
-                               match=plain==shifted, suppressed=min(plain,shifted)<10, available=True))
+                               match=plain==shifted, suppressed=withheld or min(plain,shifted)<10, available=True))
     path = out / 'dashboard.json'
     path.write_text(json.dumps(obj))
     scan(out, identifiers, stats["build_id"])

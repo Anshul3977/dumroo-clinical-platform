@@ -38,7 +38,7 @@
     selected: { condition: "", drug: "", lab: "" },
     highlighted: { condition: -1, drug: -1, lab: -1 },
     filteredLists: { condition: [], drug: [], lab: [] },
-    activePreset: null, // "comparison" | "extreme" | null
+    activePreset: null, // "supported" | "difference" | "suppressed" | null
     lastResultExists: false,
     queryTimer: null,
     queryAbort: null,
@@ -247,7 +247,7 @@
     }
     setText("overviewHeroUnit", "");
     setText("overviewHeadlineTail", title);
-    setText("overviewSubline", "No verified cohort counts can be displayed until /api/dashboard matches the active database.");
+    setText("overviewSubline", "Verified dashboard counts are unavailable.");
     setText("evVerifyVal", "Withheld");
     setText("evVerifyNote", isMismatch ? "Build ID mismatch (HTTP 409)" : "Metadata unavailable");
     setText("evIntakeVal", "—");
@@ -284,7 +284,7 @@
     setText("privacyThresholdInline", String(minCount));
     setText(
       "differencingWarning",
-      `Withholding counts below ${minCount} stops direct small-cell disclosure, but overlapping permitted queries can still reveal a single patient by subtraction:`
+      `This server blocks small pairwise differences across counts and the dashboard funnel. Restarts, separate workers and combinations of three or more queries can still expose small groups. Example of a subtraction checked here:`
     );
 
     renderOverview(data, minCount);
@@ -330,7 +330,7 @@
         numEl.textContent = "Withheld";
       }
       if (unitEl) unitEl.textContent = "";
-      if (tailEl) tailEl.textContent = `Primary cohort count withheld (fewer than ${minCount} patients).`;
+      if (tailEl) tailEl.textContent = `Primary cohort count withheld for privacy.`;
       setText(
         "overviewSubline",
         "Derived percentages, complements, and cohort marks are hidden to protect small-cell privacy."
@@ -380,7 +380,7 @@
     } else if (ver && ver.suppressed) {
       if (evVerifyVal) {
         evVerifyVal.className = "evidence-value is-warn";
-        evVerifyVal.textContent = `Withheld (< ${minCount})`;
+        evVerifyVal.textContent = `Withheld for privacy`;
       }
       setText("evVerifyNote", "Counts below threshold are not displayed.");
     } else {
@@ -546,7 +546,7 @@
         Boolean(s.suppressed) || (s.key === "query" && (s.rows === null || s.rows === undefined));
       if (suppressed) {
         num.className = "stage-node-num is-suppressed";
-        num.textContent = `Withheld (< ${minCount} patients)`;
+        num.textContent = `Withheld for privacy`;
       } else {
         num.className = "stage-node-num";
         num.textContent = fmtInt(s.rows);
@@ -996,7 +996,7 @@
 
         const num = document.createElement("div");
         num.className = `cohort-step-num ${isSuppressed ? "is-suppressed" : ""}`;
-        num.textContent = isSuppressed ? `Withheld (< ${minCount})` : fmtInt(step.count);
+        num.textContent = isSuppressed ? `Withheld for privacy` : fmtInt(step.count);
 
         const sub = document.createElement("div");
         sub.className = "cohort-step-sub";
@@ -1049,7 +1049,7 @@
     if (detailFrame) {
       if (!denomOk || !finOk || denom.count - fin.count < minCount) {
         setText("cohortDetailTitle", "Among eligible patients");
-        setText("cohortDetailNote", `Withheld below the ${minCount}-patient privacy threshold.`);
+        setText("cohortDetailNote", `Withheld for privacy.`);
         setText("cohortDetailKpi", "Withheld");
         $("cohortDotsSlot").innerHTML = `<p class="not-measured-box" style="margin:0">Aggregate marks, percentages, and complements are hidden.</p>`;
         setText("cohortDetailFoot", "");
@@ -1103,7 +1103,7 @@
         setText("verRawSqlNote", "CSV check · total only (shares helpers)");
       } else if (isSuppressed) {
         seal.classList.add("is-suppressed");
-        seal.innerHTML = `${iconSvg("lock")}<span>Count withheld (< ${minCount} patients)</span>`;
+        seal.innerHTML = `${iconSvg("lock")}<span>Count withheld for privacy</span>`;
         setText("verPandasNote", "Independent check · suppressed");
         setText("verRawSqlNote", "CSV check · suppressed");
       } else {
@@ -1164,7 +1164,7 @@
     if (uVal) {
       if (ds.unshifted_count === null || ds.unshifted_count === undefined) {
         uVal.className = "shift-card-val is-suppressed";
-        uVal.textContent = `Withheld (< ${minCount})`;
+        uVal.textContent = `Withheld for privacy`;
       } else {
         uVal.className = "shift-card-val";
         uVal.textContent = fmtInt(ds.unshifted_count);
@@ -1173,7 +1173,7 @@
     if (sVal) {
       if (ds.shifted_count === null || ds.shifted_count === undefined) {
         sVal.className = "shift-card-val is-suppressed";
-        sVal.textContent = `Withheld (< ${minCount})`;
+        sVal.textContent = `Withheld for privacy`;
       } else {
         sVal.className = "shift-card-val";
         sVal.textContent = fmtInt(ds.shifted_count);
@@ -1434,10 +1434,11 @@
   }
 
   function updatePresetHighlights() {
+    $("exampleDifferenceBtn")?.classList.toggle("is-selected", state.activePreset === "difference");
     const btnComp = $("exampleSupportedBtn");
     const btnExt = $("exampleSuppressedBtn");
-    btnComp?.classList.toggle("is-selected", state.activePreset === "comparison");
-    btnExt?.classList.toggle("is-selected", state.activePreset === "extreme");
+    btnComp?.classList.toggle("is-selected", state.activePreset === "supported");
+    btnExt?.classList.toggle("is-selected", state.activePreset === "suppressed");
   }
 
   function cancelPendingQuery() {
@@ -1561,11 +1562,11 @@
         state.lastResultExists = true;
         renderResult(
           "suppressed",
-          "Protected small cell",
-          `Count withheld · fewer than ${minCount} patients`,
-          `Counts from 0 through ${minCount - 1} are intentionally withheld to reduce the risk of singling out individuals.`,
+          "Privacy protection",
+          `Count withheld`,
+          `Counts from 0 through ${minCount - 1} are intentionally withheld to reduce the risk of singling out individuals. We also withhold counts when comparison with a dashboard or previously released cohort could reveal such a small group.`,
           {
-            tech: `${reqStr}\nHTTP 403 Forbidden\n${payload?.detail || `Count suppressed: fewer than ${minCount} patients`}`,
+            tech: `${reqStr}\nHTTP 403 Forbidden\n${payload?.detail || `Count suppressed for privacy`}`,
           }
         );
       } else if (resp.status === 403) {
@@ -1731,7 +1732,7 @@
     resetQueryBuilder();
 
     const requiredFields =
-      kind === "supported"
+      kind === "difference"
         ? [
             { field: "condition", code: STUDY_COMPARISON_PRESET.condition, label: "Diabetes (44054006)" },
             { field: "drug", code: STUDY_COMPARISON_PRESET.drug, label: "Metformin (metformin)" },
@@ -1759,9 +1760,9 @@
     const opSel = $("qOpSelect");
     const valInp = $("qValueInput");
     if (opSel) opSel.value = "gt";
-    if (valInp) valInp.value = kind === "supported" ? STUDY_COMPARISON_PRESET.value : "20";
+    if (valInp) valInp.value = { supported: "7", difference: STUDY_COMPARISON_PRESET.value, suppressed: "20" }[kind];
 
-    state.activePreset = kind === "supported" ? "comparison" : "extreme";
+    state.activePreset = kind;
     updatePresetHighlights();
     syncLabControls();
     updateRequestPreview();
@@ -1969,6 +1970,7 @@
       runQuery();
     });
     $("queryResetBtn")?.addEventListener("click", () => resetQueryBuilder());
+    $("exampleDifferenceBtn")?.addEventListener("click", () => applyExample("difference"));
     $("exampleSupportedBtn")?.addEventListener("click", () => applyExample("supported"));
     $("exampleSuppressedBtn")?.addEventListener("click", () => applyExample("suppressed"));
   }

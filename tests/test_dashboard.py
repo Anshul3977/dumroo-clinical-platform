@@ -161,3 +161,51 @@ def test_scanner_error_blocks_publication(source, monkeypatch):
     with pytest.raises(PipelineError, match="Privacy scan failed"):
         run(source, source / "published", secrets.token_hex())
     assert not (source / "published").exists()
+
+
+@pytest.mark.parametrize("dashboard_first", [True, False])
+def test_dashboard_reserves_cohorts_before_exploration(source, dashboard_first):
+    # Ten hypertension patients are one short of the published total and funnel.
+    with (source / "patients.csv").open("a") as patients:
+        patients.write("extraSubject,1980-01-01,PrivateName\n")
+    with (source / "medications.csv").open("a") as meds:
+        meds.write("2020-01-01,extraSubject,,Metformin\n")
+    out = source / "published"
+    run(source, out, secrets.token_hex())
+    client = TestClient(create_app(out / "clinical.duckdb"))
+    if dashboard_first:
+        assert client.get("/api/dashboard").status_code == 200
+    response = client.get("/counts?condition=59621000")
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Count suppressed for privacy"}
+    assert client.get("/api/dashboard").status_code == 200
+
+
+def test_empty_build(published):
+    out, client = published
+    with duckdb.connect(str(out / "clinical.duckdb")) as db:
+        db.execute("DELETE FROM dashboard_build")
+    for url in ("/api/dashboard", "/research", "/counts?drug=metformin"):
+        assert client.get(url).status_code == 503
+
+
+def test_nested_difference(source):
+    with (source / "patients.csv").open("a") as patients:
+        patients.write("extraSubject,1980-01-01,PrivateName\n")
+    with (source / "conditions.csv").open("a") as conditions:
+        for i in range(10):
+            conditions.write(f"2020-01-01,privateSubject{i},44054006,Diabetes\n")
+    out = source / "published"
+    result = run(source, out, secrets.token_hex())
+    assert result["suppressed"] and result["duckdb_count"] is None
+    client = TestClient(create_app(out / "clinical.duckdb"))
+    obj = json.loads((out / "dashboard.json").read_text())
+    assert [s["count"] for s in obj["research"]["funnel"]] == [11, None, None, None]
+    assert obj["research"]["verification"]["duckdb"] is None
+    assert obj["date_shift"]["shifted_count"] is None
+    assert obj["stages"][-1]["rows"] is None
+    assert client.get("/api/dashboard").json()["research"] == obj["research"]
+    for url in ("/research", "/counts?drug=metformin", "/counts?drug=unknown"):
+        response = client.get(url)
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Count suppressed for privacy"}

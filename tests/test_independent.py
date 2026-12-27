@@ -718,18 +718,26 @@ def test_api_health_research_and_counts(tmp_path: pathlib.Path) -> None:
     assert r_res.status_code == 200
     assert r_res.json() == {"count": 12}
 
+    # These overlapping synthetic cohorts differ by fewer than ten.
+    assert client.get("/counts?condition=44054006").status_code == 403
+    assert client.get("/research").json() == {"count": 12}
+
+    # Test each filter's standalone semantics with fresh release history.
+    def standalone(*args, **kwargs):
+        return TestClient(api_module.create_app(db_path)).get(*args, **kwargs)
+
     # Single filter >= 10
-    r_cond = client.get("/counts", params={"condition": "44054006"})
+    r_cond = standalone("/counts", params={"condition": "44054006"})
     assert r_cond.status_code == 200
     assert r_cond.json() == {"count": 14}
 
     # Drug normalization in /counts
-    r_drug = client.get("/counts", params={"drug": "Glucophage XR"})
+    r_drug = standalone("/counts", params={"drug": "Glucophage XR"})
     assert r_drug.status_code == 200
     assert r_drug.json() == {"count": 13}  # 12 adults + 1 underage
 
     # Multi-filter ANDed
-    r_combo = client.get(
+    r_combo = standalone(
         "/counts",
         params={"condition": "44054006", "drug": "metformin", "lab": "4548-4", "op": "gt", "value": "5.7"},
     )
@@ -737,15 +745,15 @@ def test_api_health_research_and_counts(tmp_path: pathlib.Path) -> None:
     assert r_combo.json() == {"count": 12}
 
     # Lab presence without value/op
-    r_lab_only = client.get("/counts", params={"lab": "4548-4"})
+    r_lab_only = standalone("/counts", params={"lab": "4548-4"})
     assert r_lab_only.status_code == 200
     assert r_lab_only.json() == {"count": 15}
 
     # Verify gte/lt/lte/eq operators on HbA1c (values: 12 rows 5.8..6.9, 2 rows 5.5, 1 row 7.2)
-    assert client.get("/counts", params={"lab": "4548-4", "op": "gte", "value": "5.8"}).json() == {"count": 13}
-    assert client.get("/counts", params={"lab": "4548-4", "op": "lt", "value": "6.8"}).json() == {"count": 12}
-    assert client.get("/counts", params={"lab": "4548-4", "op": "lte", "value": "6.5"}).json() == {"count": 10}
-    assert client.get("/counts", params={"lab": "4548-4", "op": "eq", "value": "5.5"}).status_code == 403
+    assert standalone("/counts", params={"lab": "4548-4", "op": "gte", "value": "5.8"}).json() == {"count": 13}
+    assert standalone("/counts", params={"lab": "4548-4", "op": "lt", "value": "6.8"}).json() == {"count": 12}
+    assert standalone("/counts", params={"lab": "4548-4", "op": "lte", "value": "6.5"}).json() == {"count": 10}
+    assert standalone("/counts", params={"lab": "4548-4", "op": "eq", "value": "5.5"}).status_code == 403
 
     # Verify eq operator matches 10 equal values (200) and suppresses 1 unequal control (403)
     with duckdb.connect(str(db_path), read_only=False) as con_eq:
@@ -758,8 +766,8 @@ def test_api_health_research_and_counts(tmp_path: pathlib.Path) -> None:
             "INSERT INTO observations VALUES (?, 'enc_eq_ctrl', DATE '2021-01-01', '77777-1', '13.5', 'U/L')",
             [f"pseudo_{10:032x}"],
         )
-    assert client.get("/counts", params={"lab": "77777-1", "op": "eq", "value": "12.5"}).json() == {"count": 10}
-    assert client.get("/counts", params={"lab": "77777-1", "op": "eq", "value": "13.5"}).status_code == 403
+    assert standalone("/counts", params={"lab": "77777-1", "op": "eq", "value": "12.5"}).json() == {"count": 10}
+    assert standalone("/counts", params={"lab": "77777-1", "op": "eq", "value": "13.5"}).status_code == 403
 
     # Verify read-only per-request connection leaves no lock behind
     con_rw = duckdb.connect(str(db_path), read_only=False)
@@ -769,18 +777,18 @@ def test_api_health_research_and_counts(tmp_path: pathlib.Path) -> None:
         con_rw.close()
 
     # Exact suppression boundary: 9 -> 403, 10 -> 200
-    r_9 = client.get("/counts", params={"condition": "11111111"})
+    r_9 = standalone("/counts", params={"condition": "11111111"})
     assert r_9.status_code == 403
-    assert r_9.json() == {"detail": "Count suppressed: fewer than 10 patients"}
+    assert r_9.json() == {"detail": "Count suppressed for privacy"}
 
-    r_10 = client.get("/counts", params={"condition": "22222222"})
+    r_10 = standalone("/counts", params={"condition": "22222222"})
     assert r_10.status_code == 200
     assert r_10.json() == {"count": 10}
 
     # Single-patient isolation attempt -> 403
-    r_1 = client.get("/counts", params={"condition": "99999999"})
+    r_1 = standalone("/counts", params={"condition": "99999999"})
     assert r_1.status_code == 403
-    assert r_1.json() == {"detail": "Count suppressed: fewer than 10 patients"}
+    assert r_1.json() == {"detail": "Count suppressed for privacy"}
 
 
 def test_api_break_it_invalid_params_no_echo(tmp_path: pathlib.Path) -> None:
@@ -817,7 +825,7 @@ def test_api_break_it_invalid_params_no_echo(tmp_path: pathlib.Path) -> None:
     sqli = "44054006' OR '1'='1"
     resp_sqli = client.get("/counts", params={"condition": sqli})
     assert resp_sqli.status_code == 403
-    assert resp_sqli.json() == {"detail": "Count suppressed: fewer than 10 patients"}
+    assert resp_sqli.json() == {"detail": "Count suppressed for privacy"}
     assert sqli not in resp_sqli.text
 
 
@@ -837,7 +845,7 @@ def test_api_research_suppressed_and_missing_db_and_lazy_app(
     client_small = TestClient(api_module.create_app(small_db))
     r_small = client_small.get("/research")
     assert r_small.status_code == 403
-    assert r_small.json() == {"detail": "Count suppressed: fewer than 10 patients"}
+    assert r_small.json() == {"detail": "Count suppressed for privacy"}
 
     # Module-level lazy app works when CLINICAL_DB is unset, then picks it up dynamically
     monkeypatch.delenv("CLINICAL_DB", raising=False)
@@ -897,19 +905,21 @@ def test_api_drug_exact_match_and_aliases(tmp_path: pathlib.Path) -> None:
                     [pid],
                 )
 
-    client = TestClient(api_module.create_app(db_path))
+    def standalone(*args, **kwargs):
+        return TestClient(api_module.create_app(db_path)).get(*args, **kwargs)
+
     # Exact match must NOT collapse combinations to the first ingredient.
-    assert client.get("/counts", params={"drug": "acetaminophen"}).json() == {"count": 15}
-    assert client.get("/counts", params={"drug": "acetaminophen / oxycodone"}).json() == {"count": 11}
-    assert client.get("/counts", params={"drug": "  Acetaminophen   /   Oxycodone "}).json() == {"count": 11}
-    assert client.get("/counts", params={"drug": "DONEPEZIL / MEMANTINE"}).json() == {"count": 12}
+    assert standalone("/counts", params={"drug": "acetaminophen"}).json() == {"count": 15}
+    assert standalone("/counts", params={"drug": "acetaminophen / oxycodone"}).json() == {"count": 11}
+    assert standalone("/counts", params={"drug": "  Acetaminophen   /   Oxycodone "}).json() == {"count": 11}
+    assert standalone("/counts", params={"drug": "DONEPEZIL / MEMANTINE"}).json() == {"count": 12}
     # Stored salt form still matches exactly when present verbatim in DB.
-    assert client.get("/counts", params={"drug": "losartan potassium"}).json() == {"count": 10}
+    assert standalone("/counts", params={"drug": "losartan potassium"}).json() == {"count": 10}
     # Brand aliases fall back to clinical.pipeline.generic.
-    assert client.get("/counts", params={"drug": "Glucophage"}).json() == {"count": 10}
-    assert client.get("/counts", params={"drug": "Glucophage XR"}).json() == {"count": 10}
-    assert client.get("/counts", params={"drug": "Zestril"}).json() == {"count": 12}
-    assert client.get("/counts", params={"drug": "Synthroid"}).json() == {"count": 12}
+    assert standalone("/counts", params={"drug": "Glucophage"}).json() == {"count": 10}
+    assert standalone("/counts", params={"drug": "Glucophage XR"}).json() == {"count": 10}
+    assert standalone("/counts", params={"drug": "Zestril"}).json() == {"count": 12}
+    assert standalone("/counts", params={"drug": "Synthroid"}).json() == {"count": 12}
 
 
 def test_api_lab_unit_guards_and_numeric_regex(tmp_path: pathlib.Path) -> None:
@@ -1022,7 +1032,7 @@ def test_write_report_normal_suppressed_and_privacy(tmp_path: pathlib.Path) -> N
     out2 = tmp_path / "report_suppressed"
     write_report(out2, audit, {"duckdb_count": 7, "pandas_count": 7, "match": True})
     text2 = (out2 / "data_quality.md").read_text(encoding="utf-8")
-    assert "suppressed (< 10)" in text2
+    assert "suppressed for privacy" in text2
     assert "| DuckDB Count | 7 |" not in text2
 
 
@@ -1104,8 +1114,8 @@ def test_write_report_overlapping_transforms_and_asymmetric_suppression(
         write_report(out_asym, audit, res)
         asym_text = (out_asym / "data_quality.md").read_text(encoding="utf-8")
         assert _parse_research_cells(asym_text) == {
-            "duckdb": "suppressed (< 10)",
-            "pandas": "suppressed (< 10)",
+            "duckdb": "suppressed for privacy",
+            "pandas": "suppressed for privacy",
         }
         assert "| 12 |" not in asym_text
         assert "| 7 |" not in asym_text

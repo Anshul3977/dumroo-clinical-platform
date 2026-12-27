@@ -9,6 +9,7 @@ from pathlib import Path
 import duckdb
 
 from . import dashboard
+from .drugs import generic, RXNORM
 from .query_sql import research_cohort
 
 FIELDS = {
@@ -16,21 +17,6 @@ FIELDS = {
     "conditions": "patient encounter start stop code",
     "medications": "patient encounter start stop code description",
     "observations": "patient encounter date code value units",
-}
-DRUGS = {
-    "metformin": ("metformin glucophage riomet fortamet glumetza "
-                  "janumet glucovance actoplus synjardy invokamet "
-                  "xigduo kombiglyze jentadueto kazano prandimet"),
-    "lisinopril": "lisinopril zestril prinivil",
-    "atorvastatin": "atorvastatin lipitor",
-    "amlodipine": "amlodipine norvasc",
-    "insulin glargine": "lantus basaglar toujeo",
-    "simvastatin": "simvastatin zocor",
-    "losartan": "losartan cozaar",
-    "levothyroxine": "levothyroxine synthroid",
-    "hydrochlorothiazide": "hydrochlorothiazide microzide",
-    "ibuprofen": "ibuprofen advil motrin",
-    "acetaminophen": "acetaminophen tylenol paracetamol",
 }
 # Fixed vocabulary of reviewed clinical labels. Never learn categories during ingestion.
 CATEGORIES = {'10480-2': ['Positive (qualifier value)'],
@@ -131,41 +117,6 @@ class PipelineError(ValueError):
     """Only fixed, safe messages may be displayed by the CLI."""
 
 
-METFORMIN = re.compile(r"\b(?:" + "|".join(DRUGS["metformin"].split()) + r")\b")
-NEGATION = re.compile(r"\b(?:non|no|without|not)[\s-]+$")
-
-
-def generic(description):
-    # Repeat until removing formulation details exposes no further aliases.
-    while True:
-        normalized = _normalize(description)
-        if normalized == description:
-            return normalized
-        description = normalized
-
-
-def _normalize(description):
-    text = " ".join(description.lower().split())
-    if any(not NEGATION.search(text[:m.start()]) for m in METFORMIN.finditer(text)):
-        return "metformin"
-    text = re.sub(r"\[[^\]]*\]", "", text).strip() or text.strip("[]")
-    text = text.replace("vitamin b 12", "vitamin b12").replace("hydrocholoride", "hydrochloride")
-    names = []
-    for part in re.split(r"\s*/(?!\s*(?:ml\b|actuat\b|hr\b|h\b|day\b|g\b|kg\b|[0-9]))\s*", text):
-        part = re.sub(r"^(?:(?:nda\d+|abuse-deterrent|\d+(?:\.\d+)?\s*"
-                      r"(?:hr|actuat|mcg|mg|g|ml))\s+)+", "", part)
-        name = re.split(r"\s+(?:\d|oral\b|tablet\b|capsule\b|injection\b|transdermal\b)", part)[0]
-        name = re.sub(r" (?:hydrochloride|modified|macrocrystals)$", "", name)
-        name = {"losartan potassium": "losartan", "levothyroxine sodium": "levothyroxine"}.get(name, name)
-        for drug, variants in DRUGS.items():
-            if name == drug or name in variants.split():
-                name = drug
-                break
-        if name.strip():
-            names.append(name.strip())
-    return " / ".join(names)
-
-
 def pseudonym(salt, domain, raw):
     return hmac.new(salt.encode(), (domain + "\0" + raw).encode(),
                     hashlib.sha256).hexdigest()[:32]
@@ -185,6 +136,7 @@ def configure(db, salt, shift):
     db.create_function("token", token)
     db.create_function("full_offset", days, return_type="INTEGER")
     db.create_function("days_offset", days if shift else lambda raw: 0, ["VARCHAR"], return_type="INTEGER")
+    db.create_function("rx_generic", lambda code: RXNORM.get(code), ["VARCHAR"], "VARCHAR", null_handling="special")
     db.create_function("generic", lru_cache(8192)(generic), ["VARCHAR"], "VARCHAR")
     db.execute(f"""
         CREATE MACRO calendar(s) AS CASE WHEN regexp_full_match(s, '{DATE_PATTERN}')
@@ -312,12 +264,11 @@ def process(db, table, path, audit, shift, stats, identifiers):
             projection += 'd_start+delta AS "start", d_stop+delta AS "stop", code AS code, '
         if meds:
             transforms["drug_normalized"] = (
-                "description IS DISTINCT FROM generic(description) OR (description IS NULL AND code='860975')"
+                "description IS DISTINCT FROM coalesce(generic(description), rx_generic(code))"
             )
-            transforms["metformin_code_conflict"] = "code='860975' AND generic(description)<>'metformin'"
+            transforms["metformin_code_conflict"] = "rx_generic(code)='metformin' AND generic(description)<>'metformin'"
             projection += """
-                CASE WHEN description IS NULL AND code='860975' THEN 'metformin'
-                     ELSE generic(description) END drug,
+                coalesce(generic(description), rx_generic(code)) drug,
                 (year(d_start)-year(dob)-(strftime(d_start,'%m%d')<strftime(dob,'%m%d'))::INT)::INT
                  age_at_start FROM valid"""
         elif labs:
@@ -437,7 +388,7 @@ def run(data, out, salt, shift=False):
         if cohort != independent:
             raise ArithmeticError("Cross-check failed")
         sql, pandas = len(cohort), len(independent)
-        suppressed = min(sql, pandas) < 10
+        suppressed = dashboard.funnel_counts(audit, stats, sql)[-1] is None
         research = dict(duckdb_count=None if suppressed else sql,
                         pandas_count=None if suppressed else pandas,
                         match=sql == pandas, suppressed=suppressed)

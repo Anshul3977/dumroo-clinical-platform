@@ -464,7 +464,8 @@
 
           <div class="pinned-examples" aria-label="Preset example queries">
             <span class="pinned-label">Try a preset:</span>
-            <button class="example-pill" id="exampleSupportedBtn" type="button">Study filters without timing or age</button>
+            <button class="example-pill" id="exampleSupportedBtn" type="button">HbA1c above 7%</button>
+            <button class="example-pill" id="exampleDifferenceBtn" type="button">Differencing risk · Study filters without timing or age</button>
             <button class="example-pill" id="exampleSuppressedBtn" type="button">HbA1c above 20%</button>
           </div>
 
@@ -544,7 +545,7 @@
               <span class="meta-chip meta-chip-warn">Known limitation</span>
             </div>
             <p class="prose-body" id="differencingWarning">
-              Withholding counts below 10 stops direct small-cell disclosure, but overlapping permitted queries can still reveal a single patient by subtraction:
+              Pairwise checks protect against small differences within a running server instance. Example subtraction:
             </p>
             <div class="risk-eq mono">
               count(A) − count(A ∧ B) = count(A without B)
@@ -554,7 +555,7 @@
               <div class="details-body">
                 <ul class="plain-list">
                   <li><strong>Differential privacy &amp; budget</strong> — calibrated noise with cumulative per-project accounting.</li>
-                  <li><strong>Query-history difference checks</strong> — detect near-identical cohort predicates across requests.</li>
+                  <li><strong>Persistent cross-worker difference checks</strong> — detect near-identical cohort predicates across requests.</li>
                   <li><strong>Authentication, rate limits &amp; audit logs</strong> — accountable access and immutable query history.</li>
                   <li><strong>Approved query templates</strong> — restrict external access to pre-reviewed cohort definitions.</li>
                 </ul>
@@ -678,6 +679,7 @@
             <ul class="control-plain-list">
               <li>HMAC-SHA256 pseudonymization with runtime salt</li>
               <li>Direct identifier columns dropped before publishing</li>
+              <li>In-memory pairwise checks and private decision log</li>
               <li>Hard small-cell suppression (counts below <span id="privacyThresholdInline">10</span> withheld)</li>
               <li>Literal output token scan across artifacts</li>
               <li>Parameterized read-only SQL query endpoint</li>
@@ -691,7 +693,7 @@
             </div>
             <ul class="control-plain-list">
               <li>Differential privacy noise with query budget</li>
-              <li>Query-history differencing detection</li>
+              <li>Shared release history across workers and restarts</li>
               <li>User authentication, rate limits &amp; audit logs</li>
               <li>Pre-approved query templates</li>
             </ul>

@@ -263,7 +263,8 @@ def test_hba1c_wrong_unit_rejected_end_to_end(tmp_path: pathlib.Path) -> None:
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
 
     research = json.loads((out_dir / "research.json").read_text(encoding="utf-8"))
-    assert research == {"duckdb_count": 10, "pandas_count": 10, "match": True, "suppressed": False}
+    assert research == {"duckdb_count": None, "pandas_count": None, "match": True, "suppressed": True}
+    _check_private_count(out_dir, 10)
 
     audit = json.loads((out_dir / "audit.json").read_text(encoding="utf-8"))
     invalid_unit_rules = [
@@ -282,8 +283,8 @@ def test_hba1c_wrong_unit_rejected_end_to_end(tmp_path: pathlib.Path) -> None:
     assert bad_pid not in (out_dir / "rejected.csv").read_text(encoding="utf-8")
 
     client = TestClient(create_app(out_dir / "clinical.duckdb"))
-    assert client.get("/research").json() == {"count": 10}
-    assert client.get("/counts?lab=4548-4&op=gt&value=5.7").json() == {"count": 10}
+    assert client.get("/research").status_code == 403
+    assert client.get("/counts?lab=4548-4&op=gt&value=5.7").status_code == 403
 
 
 def test_impossible_date_2023_02_29_rejected_end_to_end(tmp_path: pathlib.Path) -> None:
@@ -348,7 +349,8 @@ def test_impossible_date_2023_02_29_rejected_end_to_end(tmp_path: pathlib.Path) 
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
 
     research = json.loads((out_dir / "research.json").read_text(encoding="utf-8"))
-    assert research == {"duckdb_count": 10, "pandas_count": 10, "match": True, "suppressed": False}
+    assert research == {"duckdb_count": None, "pandas_count": None, "match": True, "suppressed": True}
+    _check_private_count(out_dir, 10)
 
     audit = json.loads((out_dir / "audit.json").read_text(encoding="utf-8"))
     invalid_by_table = {
@@ -375,7 +377,7 @@ def test_impossible_date_2023_02_29_rejected_end_to_end(tmp_path: pathlib.Path) 
         ).fetchall() == [(None,)]
 
     client = TestClient(create_app(out_dir / "clinical.duckdb"))
-    assert client.get("/research").json() == {"count": 10}
+    assert client.get("/research").status_code == 403
 
 
 def test_unknown_patient_rejected_end_to_end(tmp_path: pathlib.Path) -> None:
@@ -467,7 +469,7 @@ def test_single_patient_query_refused_by_api(tmp_path: pathlib.Path) -> None:
     for query in suppressed_queries:
         resp = client.get(query)
         assert resp.status_code == 403, f"{query} returned {resp.status_code}: {resp.text}"
-        assert resp.json() == {"detail": "Count suppressed: fewer than 10 patients"}
+        assert resp.json() == {"detail": "Count suppressed for privacy"}
 
     # Direct patient lookup parameter must be rejected without echoing user input.
     direct = client.get("/counts?patient_id=s-p12")
@@ -761,11 +763,13 @@ def test_date_shifting_end_to_end_across_all_four_files(tmp_path: pathlib.Path) 
 
     res_plain = json.loads((out_plain / "research.json").read_text(encoding="utf-8"))
     res_shift = json.loads((out_shift / "research.json").read_text(encoding="utf-8"))
-    assert res_plain == {"duckdb_count": 12, "pandas_count": 12, "match": True, "suppressed": False}
+    assert res_plain == {"duckdb_count": None, "pandas_count": None, "match": True, "suppressed": True}
     assert res_shift == res_plain
+    _check_private_count(out_plain, 12)
+    _check_private_count(out_shift, 12)
 
-    assert TestClient(create_app(out_plain / "clinical.duckdb")).get("/research").json() == {"count": 12}
-    assert TestClient(create_app(out_shift / "clinical.duckdb")).get("/research").json() == {"count": 12}
+    assert TestClient(create_app(out_plain / "clinical.duckdb")).get("/research").status_code == 403
+    assert TestClient(create_app(out_shift / "clinical.duckdb")).get("/research").status_code == 403
 
     audit_plain = json.loads((out_plain / "audit.json").read_text(encoding="utf-8"))
     audit_shift = json.loads((out_shift / "audit.json").read_text(encoding="utf-8"))
@@ -846,3 +850,10 @@ def test_date_shifting_end_to_end_across_all_four_files(tmp_path: pathlib.Path) 
         ):
             assert pid1 == pid2 and e1_id == e2_id
             assert (d2 - d1).days == offsets[pid1]
+
+
+def _check_private_count(out, expected):
+    # The public result would expose a small difference from the patient total.
+    from clinical.query_sql import research_count
+    with duckdb.connect(str(out / "clinical.duckdb"), read_only=True) as db:
+        assert research_count(db) == expected

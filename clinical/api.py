@@ -2,8 +2,8 @@
 
 Endpoints:
   - GET /health   -> {"status": "ok"}
-  - GET /research -> {"count": N} if N >= 10, else HTTP 403 suppressed
-  - GET /counts   -> {"count": N} if N >= 10, else HTTP 403 suppressed
+  - GET /research -> {"count": N} if approved, else HTTP 403 suppressed
+  - GET /counts   -> {"count": N} if approved, else HTTP 403 suppressed
 
 Security invariants:
   - DuckDB is opened read-only per request and closed immediately afterward.
@@ -16,6 +16,9 @@ Security invariants:
 
 from __future__ import annotations
 
+from collections import deque
+from threading import Lock
+from time import time
 import json
 import math
 import os
@@ -34,8 +37,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import terminology
 from clinical.pipeline import generic as canonicalize_drug
 
-MIN_CELL_SIZE = 10
-SUPPRESSED_DETAIL = "Count suppressed: fewer than 10 patients"
+from .funnel import MIN_CELL_SIZE, visible_counts
+SUPPRESSED_DETAIL = "Count suppressed for privacy"
 INVALID_PARAMS_DETAIL = "Invalid query parameters"
 UNIT_CONFLICT_DETAIL = "Incompatible or noncanonical lab units"
 DB_UNAVAILABLE_DETAIL = "Database unavailable"
@@ -99,7 +102,7 @@ elevated_hba1c AS (
       AND TRY_CAST(TRIM(o.value) AS DOUBLE) > 5.7
       AND o.date > fm.first_start
 )
-SELECT COUNT(DISTINCT fm.patient_id)
+SELECT DISTINCT fm.patient_id
 FROM first_metformin fm
 JOIN patients p ON p.patient_id = fm.patient_id
 JOIN diabetes_patients d ON d.patient_id = fm.patient_id
@@ -112,10 +115,70 @@ def _invalid_params_response() -> JSONResponse:
     return JSONResponse(status_code=422, content={"detail": INVALID_PARAMS_DETAIL})
 
 
-def _count_response(count: int) -> JSONResponse:
-    if count < MIN_CELL_SIZE:
-        return JSONResponse(status_code=403, content={"detail": SUPPRESSED_DETAIL})
-    return JSONResponse(status_code=200, content={"count": int(count)})
+def _members(db, sql, params=()):
+    return frozenset(row[0] for row in db.execute(sql, params).fetchall())
+
+
+class ReleaseHistory:
+    """One atomic decision for a count or an entire dashboard funnel."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._released = set()
+        self._audit = deque(maxlen=1024)
+
+        self._seeded_builds = {}
+
+    def seed_dashboard(self, db):
+        # Legacy count-only databases have no published dashboard.
+        if not db.execute("SELECT 1 FROM information_schema.tables WHERE table_name='dashboard_build'").fetchone():
+            return
+        row = db.execute("SELECT build_id FROM dashboard_build").fetchone()
+        if not row or not row[0]:
+            raise ValueError("Missing dashboard build")
+        build_id = row[0]
+        with self._lock:
+            if build_id not in self._seeded_builds:
+                cohorts = _dashboard_cohorts(db)
+                counts = visible_counts(map(len, cohorts))
+                self._released.update(c for c, n in zip(cohorts, counts) if n is not None)
+                self._seeded_builds[build_id] = counts
+            return self._seeded_builds[build_id]
+
+    def allow(self, route, cohorts):
+        with self._lock:
+            pending = set()
+            for cohort in cohorts:
+                if len(cohort) < MIN_CELL_SIZE:
+                    self._audit.append((time(), route, "small"))
+                    return False
+                if cohort in self._released or cohort in pending:
+                    continue
+                for prior in self._released | pending:
+                    if any(0 < size < MIN_CELL_SIZE for size in
+                           (len(prior - cohort), len(cohort - prior))):
+                        self._audit.append((time(), route, "difference"))
+                        return False
+                pending.add(cohort)
+            self._released.update(pending)
+            self._audit.append((time(), route, "released"))
+            return True
+
+    def response(self, route, cohort):
+        if self.allow(route, [cohort]):
+            return JSONResponse({"count": len(cohort)})
+        return JSONResponse({"detail": SUPPRESSED_DETAIL}, status_code=403)
+
+
+def _dashboard_cohorts(db):
+    adults = _members(db, """
+        SELECT patient_id FROM medications WHERE drug='metformin'
+        GROUP BY patient_id HAVING arg_min(age_at_start,start)>=18
+    """)
+    diabetes = _members(db, "SELECT patient_id FROM conditions WHERE code='44054006'")
+    # Even the quality table gives the accepted patient total.
+    return [_members(db, "SELECT patient_id FROM patients"), adults,
+            adults & diabetes, _members(db, _RESEARCH_SQL)]
 
 
 def _clean_text_param(raw: str) -> str | None:
@@ -260,6 +323,7 @@ def _open_readonly(db_path: pathlib.Path | None) -> duckdb.DuckDBPyConnection:
 
 
 def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
+    history = ReleaseHistory()
     app = FastAPI(title="Mini Clinical Data Platform Count API", docs_url=None, redoc_url=None)
 
     @app.exception_handler(RequestValidationError)
@@ -301,10 +365,16 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
                 obj = json.loads(path.with_name("dashboard.json").read_text())
                 receipt = json.loads(path.with_name("scan.json").read_text())
                 with _open_readonly(path) as db:
-                    build_id, = db.execute("SELECT build_id FROM dashboard_build").fetchone()
+                    row = db.execute("SELECT build_id FROM dashboard_build").fetchone()
+                    if not row or not row[0]:
+                        raise ValueError("Missing dashboard build")
+                    build_id = row[0]
+                    counts = history.seed_dashboard(db)
                 if not build_id or obj["build_id"] != build_id or receipt["build_id"] != build_id:
                     return JSONResponse({"detail": "Dashboard build mismatch"}, status_code=409)
                 if receipt["scan"]["status"] == "passed":
+                    if [s["count"] for s in obj["research"]["funnel"]] != counts:
+                        return JSONResponse({"detail": "Dashboard build mismatch"}, status_code=409)
                     obj["privacy"]["scan"] = receipt["scan"]
                     return obj
             except (OSError, ValueError, KeyError, TypeError, duckdb.Error):
@@ -360,9 +430,9 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
         try:
             db_path = db_path_provider()
             with _open_readonly(db_path) as con:
-                row = con.execute(_RESEARCH_SQL).fetchone()
-                count = int(row[0]) if row and row[0] is not None else 0
-        except (FileNotFoundError, duckdb.IOException):
+                history.seed_dashboard(con)
+                cohort = _members(con, _RESEARCH_SQL)
+        except (FileNotFoundError, duckdb.IOException, ValueError):
             return JSONResponse(
                 status_code=503, content={"detail": DB_UNAVAILABLE_DETAIL}
             )
@@ -370,7 +440,7 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
             return JSONResponse(
                 status_code=500, content={"detail": INTERNAL_ERROR_DETAIL}
             )
-        return _count_response(count)
+        return history.response("research", cohort)
 
     @app.get("/counts")
     def counts(request: Request) -> JSONResponse:
@@ -432,12 +502,12 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
                         sql_params.append(lab)
 
                 sql = (
-                    "SELECT COUNT(DISTINCT p.patient_id) FROM patients p WHERE "
+                    "SELECT DISTINCT p.patient_id FROM patients p WHERE "
                     + " AND ".join(clauses)
                 )
-                row = con.execute(sql, sql_params).fetchone()
-                count = int(row[0]) if row and row[0] is not None else 0
-        except (FileNotFoundError, duckdb.IOException):
+                history.seed_dashboard(con)
+                cohort = _members(con, sql, sql_params)
+        except (FileNotFoundError, duckdb.IOException, ValueError):
             return JSONResponse(
                 status_code=503, content={"detail": DB_UNAVAILABLE_DETAIL}
             )
@@ -445,7 +515,7 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
             return JSONResponse(
                 status_code=500, content={"detail": INTERNAL_ERROR_DETAIL}
             )
-        return _count_response(count)
+        return history.response("counts", cohort)
 
     return app
 

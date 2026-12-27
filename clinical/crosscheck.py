@@ -2,7 +2,7 @@
 
 Reads the four raw Synthea CSV files directly and independently implements
 trimming, exact deduplication, date validation, conflicting-patient rejection,
-unknown-patient filtering, drug normalization, HbA1c unit conversion, and the
+unknown-patient filtering, HbA1c unit conversion, and the
 research question count without importing the DuckDB pipeline or query_sql.
 """
 
@@ -16,9 +16,11 @@ from typing import Iterable
 
 import pandas as pd
 
+from .drugs import RXNORM, generic as normalize_drug
+
 DIABETES_CODE = "44054006"
 HBA1C_CODE = "4548-4"
-METFORMIN_CODE = "860975"
+
 HBA1C_THRESHOLD = 5.7
 MIN_AGE = 18
 SUBFOLDER_NAME = "coherent-clinical-data-csv"
@@ -34,48 +36,6 @@ _NUMERIC_RE = re.compile(
     r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"
 )
 
-# Metformin and known metformin brand / combination product names.
-# Combination drugs containing metformin as a component map to "metformin".
-_METFORMIN_TERMS = (
-    r"metformin|glucophage|riomet|fortamet|glumetza|"
-    r"janumet|glucovance|actoplus|synjardy|invokamet|"
-    r"xigduo|kombiglyze|jentadueto|kazano|prandimet"
-)
-_METFORMIN_RE = re.compile(rf"\b(?:{_METFORMIN_TERMS})\b", re.IGNORECASE)
-_NEGATED_PREFIX_RE = re.compile(
-    r"(?:^|[\s,;/(\[])(?:non|no|not|without|w/o)[\s-]+$",
-    re.IGNORECASE,
-)
-_NEGATED_SUFFIX_RE = re.compile(r"^[\s-]+free\b", re.IGNORECASE)
-
-# Shared simple generic/brand dictionary for common drugs (whole-word matching).
-_COMMON_DRUG_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\blisinopril\b", re.IGNORECASE), "lisinopril"),
-    (re.compile(r"\b(?:atorvastatin|lipitor)\b", re.IGNORECASE), "atorvastatin"),
-    (re.compile(r"\bamlodipine\b", re.IGNORECASE), "amlodipine"),
-    (re.compile(r"\b(?:insulin glargine|lantus)\b", re.IGNORECASE), "insulin glargine"),
-    (re.compile(r"\bsimvastatin\b", re.IGNORECASE), "simvastatin"),
-    (re.compile(r"\blosartan\b", re.IGNORECASE), "losartan"),
-    (re.compile(r"\blevothyroxine\b", re.IGNORECASE), "levothyroxine"),
-    (re.compile(r"\bhydrochlorothiazide\b", re.IGNORECASE), "hydrochlorothiazide"),
-    (re.compile(r"\b(?:ibuprofen|advil|motrin)\b", re.IGNORECASE), "ibuprofen"),
-    (re.compile(r"\b(?:acetaminophen|tylenol)\b", re.IGNORECASE), "acetaminophen"),
-]
-
-_DOSE_SUFFIX_RE = re.compile(
-    r"\b(?:\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?\s*"
-    r"(?:mg|mcg|g|ml|l|unit|units|iu|meq|hr|%)(?:/ml|/hr)?)\b",
-    re.IGNORECASE,
-)
-_FORM_SUFFIX_RE = re.compile(
-    r"\b(?:"
-    r"extended[\s-]release|delayed[\s-]release|sustained[\s-]release|"
-    r"oral|tablet|tablets|capsule|capsules|solution|suspension|"
-    r"injection|injectable|syringe|pen|injector|cream|ointment|"
-    r"patch|spray|drops|elixir|syrup|xr|er|dr|sr|hr|hcl|hydrochloride"
-    r")\b",
-    re.IGNORECASE,
-)
 _WS_RE = re.compile(r"\s+")
 
 
@@ -148,34 +108,6 @@ def _require_columns(df: pd.DataFrame, required: Iterable[str], table: str) -> N
     if missing:
         raise ValueError(f"Missing required column(s) in {table}: {', '.join(missing)}")
 
-
-def _is_metformin_text(text: str) -> bool:
-    """Return True if text mentions metformin (or an alias) without negation."""
-    for match in _METFORMIN_RE.finditer(text):
-        prefix = text[: match.start()]
-        suffix = text[match.end() :]
-        if _NEGATED_PREFIX_RE.search(prefix) or _NEGATED_SUFFIX_RE.search(suffix):
-            continue
-        return True
-    return False
-
-
-def normalize_drug(name: str) -> str:
-    """Normalize a medication description to a lowercase generic drug name."""
-    cleaned = name.strip()
-    if not cleaned:
-        return ""
-    if _is_metformin_text(cleaned):
-        return "metformin"
-    for pattern, generic in _COMMON_DRUG_PATTERNS:
-        if pattern.search(cleaned):
-            return generic
-    lowered = cleaned.lower()
-    lowered = _DOSE_SUFFIX_RE.sub(" ", lowered)
-    lowered = _FORM_SUFFIX_RE.sub(" ", lowered)
-    lowered = re.sub(r"[\[\](),/]+", " ", lowered)
-    lowered = _WS_RE.sub(" ", lowered).strip(" -.")
-    return lowered or cleaned.lower()
 
 
 def _parse_positive_finite_float(raw: str) -> float | None:
@@ -330,7 +262,7 @@ def _load_first_metformin_dates(
     code_series = df["CODE"] if has_code_col else pd.Series("", index=df.index)
     desc_series = df["DESCRIPTION"] if has_desc_col else pd.Series("", index=df.index)
 
-    # Use description when nonblank; fall back to RxNorm CODE 860975 only when
+    # Use description when nonblank; fall back to a mapped RxNorm code only when
     # description is blank.
     unique_descs = desc_series.unique()
     metformin_descs = {
@@ -339,7 +271,7 @@ def _load_first_metformin_dates(
     is_metformin = (
         (desc_series != "") & desc_series.isin(metformin_descs)
     ) | (
-        (desc_series == "") & (code_series == METFORMIN_CODE)
+        (desc_series == "") & (code_series.map(RXNORM) == "metformin")
     )
     df = df.loc[is_metformin]
     if df.empty:

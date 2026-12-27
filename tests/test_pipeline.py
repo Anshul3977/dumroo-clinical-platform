@@ -274,3 +274,31 @@ def test_dashboard(data):
     assert opts["conditions"] == opts["drugs"] == []
     (out / "dashboard.json").unlink()
     assert client.get("/api/dashboard").status_code == 503
+
+
+def test_reviewed_products(data):
+    from clinical.crosscheck import normalize_drug
+
+    for raw, expected in [
+        ("Crestor 10 MG / Plavix 75 MG", "rosuvastatin / clopidogrel"),
+        ("Humalog 100 UNT/ML", "insulin lispro"),
+        ("Oral Tablet [Trijardy XR]", "metformin"),
+        ("Jardiance", "empagliflozin"),
+    ]:
+        assert generic(raw) == normalize_drug(raw) == expected
+    for raw in ("w/o Trijardy", "Segluromet-free", "non-Qternmet"):
+        assert generic(raw) != "metformin"
+
+    (data / "medications.csv").write_text("""START,PATIENT,DESCRIPTION,CODE
+2020-01-02,secretPerson,,314076
+2020-01-02,other,,197361
+2020-01-02,young,Crestor,314077
+2020-01-02,young,,999999
+""")
+    out = data / "products"
+    build(data, out, secrets.token_hex())
+    with duckdb.connect(str(out / "clinical.duckdb"), read_only=True) as db:
+        assert dict(db.execute("select code, drug from medications").fetchall()) == {
+            "314076": "lisinopril", "197361": "amlodipine",
+            "314077": "rosuvastatin", "999999": None,
+        }

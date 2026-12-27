@@ -1,4 +1,6 @@
 """Static terminology labels from MITRE Coherent synthetic CSVs (CC BY 4.0)."""
+from .drugs import DRUGS as CANONICAL_DRUGS
+
 CONDITIONS = {'10509002': 'Acute bronchitis (disorder)',
  '109838007': 'Overlapping malignant neoplasm of colon',
  '110030002': 'Concussion injury of brain',
@@ -372,8 +374,7 @@ DRUGS = {'acetaminophen',
  'verapamil',
  'verzenio',
  'vitamin b12',
- 'warfarin sodium',
- 'yaz'}
+ 'yaz'} | set(CANONICAL_DRUGS)
 
 # Consolidate codes with multiple source descriptions.
 OBSERVATIONS.update({
