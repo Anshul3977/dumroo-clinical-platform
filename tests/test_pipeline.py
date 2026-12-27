@@ -15,8 +15,8 @@ def data(tmp_path):
 secretPerson,2002/01/02,,SecretName,SecretStreet,F
 young,2002-01-03,,,,
 other,1990-01-01,,,,
-conflict,2000-01-01,,,,
-conflict,2001-01-01,,,,
+fixtureConflictID,2000-01-01,,,,
+fixtureConflictID,2001-01-01,,,,
 bad,2000-01-01,2023-02-29,,,
 """,
         "conditions": """START,PATIENT,CODE,DESCRIPTION
@@ -24,8 +24,8 @@ bad,2000-01-01,2023-02-29,,,
 2024-01-01, secretPerson ,44054006,SecretName
 2020-01-01,young,44054006,
 2020-01-01,other,44054006,
-2020-01-01,conflict,44054006,
-03/04/2020,missing,1,
+2020-01-01,fixtureConflictID,44054006,
+03/04/2020,fixtureMissingID,1,
 """,
         "medications": """START,PATIENT,DESCRIPTION,ENCOUNTER
 2020-01-02T23:59:59.04-0800,secretPerson,Glucophage XR,secretVisit
@@ -242,3 +242,35 @@ def test_drug_round_trip():
         ("Albuterol 2 MG/ML", "albuterol"),
     ]:
         assert generic(raw) == generic(expected) == expected
+
+
+def test_dashboard(data):
+    from fastapi.testclient import TestClient
+    from clinical.api import create_app
+
+    out = data / "published"
+    salt = secrets.token_hex()
+    run(data, out, salt, shift=True)
+    path = out / "clinical.duckdb"
+    client = TestClient(create_app(path))
+    response = client.get("/api/dashboard")
+    summary = response.json()
+    for secret in (salt, "secretPerson", "SecretName", "secretVisit", "2002-01-02", '"patient_id":'):
+        assert secret not in response.text
+    assert summary["privacy"]["scan"]["files_checked"] == len(list(out.iterdir()))
+    assert summary["stages"][-1]["rows"] is None
+    assert all(step["suppressed"] and step["count"] is None for step in summary["research"]["funnel"])
+    assert summary["research"]["verification"] == dict(
+        duckdb=None, pandas=None, raw_sql=None, match=True, verified=True, suppressed=True)
+    assert summary["date_shift"] == dict(output_shifted=True, shifted_count=None, unshifted_count=None,
+                                         suppressed=True, match=True, available=True)
+    assert summary["quality"]["hba1c_units"]["after"] == [{"unit": "%", "rows": 4}]
+    assert client.get("/api/options").json()["labs"] == []
+    with duckdb.connect(str(path)) as db:
+        db.execute("""INSERT INTO observations (patient_id,code,units)
+                      SELECT i::VARCHAR,'4548-4','%' FROM range(10) t(i)""")
+    opts = client.get("/api/options").json()
+    assert opts["labs"] == [dict(value="4548-4", label="HbA1c", unit="%")]
+    assert opts["conditions"] == opts["drugs"] == []
+    (out / "dashboard.json").unlink()
+    assert client.get("/api/dashboard").status_code == 503

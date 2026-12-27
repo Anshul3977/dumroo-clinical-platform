@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dumroo Clinical Atlas — From Raw Records to Trusted Answer</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#mainContent">Skip to content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="#/overview" aria-label="Dumroo Clinical Atlas home">
+        <svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="7" fill="#10243A"/>
+          <path d="M5 10.5C9.5 10.5 10 15.5 13.5 15.5" stroke="#F6F2E9" stroke-width="1.7" stroke-linecap="round"/>
+          <path d="M5 15.5H22.5" stroke="#F6F2E9" stroke-width="1.9" stroke-linecap="round"/>
+          <path d="M5 20.5C9.5 20.5 10 15.5 13.5 15.5" stroke="#F6F2E9" stroke-width="1.7" stroke-linecap="round"/>
+          <path d="M16 15.5C18 15.5 18.2 21.5 21.5 21.5" stroke="#D96B59" stroke-width="1.7" stroke-linecap="round"/>
+          <circle cx="25" cy="15.5" r="3.4" fill="#2BA49E"/>
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">Dumroo Clinical</span>
+          <span class="brand-sub">Research Atlas</span>
+        </div>
+      </a>
+
+      <nav class="primary-nav" aria-label="Atlas views">
+        <a class="nav-tab is-active" href="#/overview" data-route="overview">Overview</a>
+        <a class="nav-tab" href="#/pipeline" data-route="pipeline">Pipeline</a>
+        <a class="nav-tab" href="#/quality" data-route="quality">Data quality</a>
+        <a class="nav-tab" href="#/cohort" data-route="cohort">Research cohort</a>
+        <a class="nav-tab" href="#/query" data-route="query">Query</a>
+        <a class="nav-tab" href="#/privacy" data-route="privacy">Privacy</a>
+      </nav>
+
+      <div class="header-meta">
+        <span class="meta-chip meta-chip-synthetic" id="syntheticBadge">Synthetic data</span>
+        <button class="btn-icon-text" id="refreshBtn" type="button" title="Reload dashboard metadata and options">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 12a8 8 0 0114.2-5M20 12a8 8 0 01-14.2 5M18 3v4h-4M6 21v-4h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="canvas" id="mainContent" tabindex="-1">
+    <div id="globalBanner" class="banner hidden" role="alert" aria-live="polite"></div>
+
+    <!-- ══════════════════════════════════════════════════
+         VIEW 1: OVERVIEW (OPENING FINDING)
+         ══════════════════════════════════════════════════ -->
+    <section class="view is-active" id="view-overview" data-view="overview" aria-labelledby="overviewHeading">
+      <div class="overview-shell">
+        <div class="overview-hero">
+          <div class="hero-stat-col">
+            <div class="hero-kicker-line">
+              <span class="synthetic-inline">Chapter 01 · Aggregate finding</span>
+              <span class="sep-dot" aria-hidden="true">·</span>
+              <span id="overviewThresholdLabel">Suppression &lt; 10 patients</span>
+            </div>
+            <h1 class="hero-headline" id="overviewHeading">
+              <span class="hero-lead-group"><span class="hero-number" id="overviewHeroNum">—</span> <span class="hero-unit-word" id="overviewHeroUnit">patients</span></span>
+              <span id="overviewHeadlineTail">Loading primary cohort finding…</span>
+            </h1>
+            <p class="hero-subline" id="overviewSubline">Reading aggregate pipeline metadata from the local API.</p>
+          </div>
+
+          <div class="hero-actions-col">
+            <button class="btn-trace" id="traceBtn" type="button">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M4 12h12m0 0l-4-4m4 4l-4 4M19 6v12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Trace the count</span>
+            </button>
+            <a class="link-quiet" href="#/pipeline">Start walkthrough →</a>
+          </div>
+        </div>
+
+        <figure class="flow-stage" id="heroFlowFigure" aria-label="Schematic data flow from source tables to qualifying research cohort">
+          <div id="heroFlowChart" class="flow-svg-wrap">
+            <div class="skeleton-block">Loading schematic flow…</div>
+          </div>
+          <figcaption class="sr-only" id="heroFlowCaption">
+            Source clinical CSV tables flow into accepted records, convert from rows to distinct patients, narrow to adults with diabetes on metformin, and highlight the qualifying research cohort.
+          </figcaption>
+        </figure>
+
+        <div class="evidence-strip" role="region" aria-label="Key evidence summary">
+          <a class="evidence-item" href="#/cohort" id="evVerifyLink">
+            <div class="evidence-label">Cross-check</div>
+            <div class="evidence-value" id="evVerifyVal">—</div>
+            <div class="evidence-note" id="evVerifyNote">Checking verification status…</div>
+          </a>
+
+          <a class="evidence-item" href="#/pipeline">
+            <div class="evidence-label">Intake reconciliation</div>
+            <div class="evidence-value" id="evIntakeVal">—</div>
+            <div class="evidence-note" id="evIntakeNote">Loading source table totals…</div>
+          </a>
+
+          <a class="evidence-item" href="#/cohort">
+            <div class="evidence-label">Date-shift sensitivity</div>
+            <div class="evidence-value" id="evShiftVal">—</div>
+            <div class="evidence-note" id="evShiftNote">Checking shifted comparison…</div>
+          </a>
+
+          <a class="evidence-item" href="#/privacy">
+            <div class="evidence-label">Output token scan</div>
+            <div class="evidence-value" id="evScanVal">—</div>
+            <div class="evidence-note" id="evScanNote">Reading scan receipt…</div>
+          </a>
+        </div>
+
+        <div class="overview-footnotes">
+          <details class="atlas-details atlas-details-inline" id="methodsDetails">
+            <summary>Methods note: codes, cohort definition &amp; timing boundaries</summary>
+            <div class="details-body methods-grid">
+              <div>
+                <strong>Cohort definition.</strong> Patients aged 18+ at their earliest recorded metformin prescription, with a diagnosis of diabetes (<span class="mono">SNOMED 44054006</span>), and at least one HbA1c observation (<span class="mono">LOINC 4548-4</span>) strictly above <span class="mono">5.7%</span> on a calendar day after first metformin.
+              </div>
+              <div>
+                <strong>Timing note.</strong> No requirement is imposed on whether the diabetes diagnosis occurred before or after metformin initiation. Because synthetic exports are used, interpret counts as pipeline verification findings rather than clinical estimates.
+              </div>
+              <div>
+                <strong>Schematic line weight.</strong> Equal-weight flow strokes show structural lineage, not proportional row volume. Small-cell counts below the platform threshold are withheld without derived percentages, complements, or marks.
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════
+         VIEW 2: PIPELINE & RECONCILIATION
+         ══════════════════════════════════════════════════ -->
+    <section class="view" id="view-pipeline" data-view="pipeline" aria-labelledby="pipelineHeading">
+      <div class="view-header">
+        <div>
+          <div class="chapter-kicker">Chapter 02 · From raw CSVs to accepted rows</div>
+          <h1 class="view-title" id="pipelineHeading">Pipeline &amp; reconciliation</h1>
+          <p class="view-desc" id="pipelineLead">How raw source rows move through validation, pseudonymization, and patient-level aggregation.</p>
+        </div>
+        <a class="link-quiet" href="#/quality">Next: Data quality →</a>
+      </div>
+
+      <div class="stage-spine" id="stageRail" role="list" aria-label="Pipeline stages"></div>
+
+      <div class="pipeline-ledger-grid">
+        <div class="ledger-main">
+          <div class="section-head-line">
+            <h2 class="panel-title">Intake by source table</h2>
+            <span class="panel-meta" id="intakeTotalMeta">Loading totals…</span>
+          </div>
+
+          <div id="sourceCompositionBar" class="comp-bar-wrap" aria-label="Proportional row share by source table"></div>
+
+          <div class="table-scroll">
+            <table class="atlas-table intake-table" aria-label="Per-table intake totals">
+              <thead>
+                <tr>
+                  <th>Table</th>
+                  <th class="vol-col-head">Volume</th>
+                  <th class="num">Input</th>
+                  <th class="num">Accepted</th>
+                  <th class="num">Excluded</th>
+                  <th class="num">Share</th>
+                </tr>
+              </thead>
+              <tbody id="intakeTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <aside class="ledger-aside" aria-label="Exclusion reconciliation">
+          <div class="section-head-line">
+            <h2 class="panel-title">Exclusions by reason</h2>
+            <span class="panel-meta" id="exclusionMeta">Rejected vs. removed</span>
+          </div>
+          <div id="exclusionSplitChart" class="chart-slot"></div>
+          <p class="prose-note" id="exclusionCallout"></p>
+        </aside>
+      </div>
+
+      <div class="rule-section">
+        <div class="section-head-line">
+          <div>
+            <h2 class="panel-title">Key transformation &amp; exclusion rules</h2>
+            <span class="panel-meta" id="rulesSummaryMeta">Loading rule counts…</span>
+          </div>
+          <span class="panel-meta" id="rulesGroupedMeta"></span>
+        </div>
+
+        <div class="table-scroll">
+          <table class="atlas-table rules-table" aria-label="Most impactful pipeline rules">
+            <thead>
+              <tr>
+                <th>Rule</th>
+                <th>Action</th>
+                <th>Tables affected</th>
+                <th class="num">Row applications</th>
+              </tr>
+            </thead>
+            <tbody id="topRulesBody"></tbody>
+          </table>
+        </div>
+        <p class="prose-note">
+          Transformation counts apply to accepted rows and may overlap; they are never summed as distinct records.
+        </p>
+
+        <details class="atlas-details" id="fullAuditDetails">
+          <summary id="fullAuditSummary">Open full rule audit</summary>
+          <div class="details-body">
+            <div class="audit-toolbar">
+              <div class="chip-group" role="group" aria-label="Filter rules by action">
+                <button class="chip is-active" type="button" data-action-filter="all">All actions</button>
+                <button class="chip" type="button" data-action-filter="rejected">Rejected</button>
+                <button class="chip" type="button" data-action-filter="removed">Removed</button>
+                <button class="chip" type="button" data-action-filter="transformed">Transformed</button>
+              </div>
+              <div class="audit-controls-right">
+                <label class="inline-check">
+                  <input type="checkbox" id="showZeroRulesToggle">
+                  <span id="showZeroRulesLabel">Show rules with no changes</span>
+                </label>
+                <select class="select-field" id="ruleTableFilter" aria-label="Filter audit by table">
+                  <option value="all">All tables</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-scroll audit-scroll">
+              <table class="atlas-table" aria-label="Detailed rule audit">
+                <thead>
+                  <tr>
+                    <th>Table</th>
+                    <th>Rule</th>
+                    <th>Raw key</th>
+                    <th>Action</th>
+                    <th class="num">Rows</th>
+                  </tr>
+                </thead>
+                <tbody id="auditRulesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════
+         VIEW 3: DATA QUALITY
+         ══════════════════════════════════════════════════ -->
+    <section class="view" id="view-quality" data-view="quality" aria-labelledby="qualityHeading">
+      <div class="view-header">
+        <div>
+          <div class="chapter-kicker">Chapter 03 · Auditing values, blanks &amp; units</div>
+          <h1 class="view-title" id="qualityHeading">Data quality &amp; units</h1>
+          <p class="view-desc" id="qualityLead">Required-field presence, optional blanks, duplicate removal, unit changes, and HbA1c reconciliation.</p>
+        </div>
+        <a class="link-quiet" href="#/cohort">Next: Research cohort →</a>
+      </div>
+
+      <!-- Quiet status band when all tables pass 100%, auto-expands table on any exception -->
+      <div id="requiredCompletenessSlot" class="req-status-band"></div>
+
+      <div class="quality-main-grid">
+        <!-- Left column: HbA1c before/after + Unit normalization -->
+        <div class="quality-col">
+          <section class="quality-block" aria-labelledby="hba1cTitle">
+            <div class="section-head-line">
+              <h2 class="panel-title" id="hba1cTitle">HbA1c before &amp; after cleaning</h2>
+              <span class="panel-meta mono">LOINC 4548-4</span>
+            </div>
+            <div class="quality-callout" id="hba1cHeadline">—</div>
+            <div id="hba1cChartSlot" class="chart-slot"></div>
+            <div id="hba1cExclusionsSlot"></div>
+          </section>
+
+          <section class="quality-block quality-block-sep" aria-labelledby="unitNormTitle">
+            <div class="section-head-line">
+              <h2 class="panel-title" id="unitNormTitle">Unit conversions &amp; removals</h2>
+              <span class="panel-meta">Accepted observations</span>
+            </div>
+            <div class="quality-callout" id="unitNormHeadline">—</div>
+            <div id="conversionSplitSlot" class="chart-slot"></div>
+            <div id="conversionBreakdownSlot"></div>
+          </section>
+        </div>
+
+        <!-- Right column: Completeness (no blank fields) + Exact duplicates chart -->
+        <div class="quality-col">
+          <section class="quality-block" aria-labelledby="completenessTitle">
+            <div class="section-head-line">
+              <h2 class="panel-title" id="completenessTitle">Rows with no blank fields</h2>
+              <span class="panel-meta">Includes optional fields</span>
+            </div>
+            <div id="noBlanksChart" class="chart-slot"></div>
+            <p class="prose-note">
+              Optional blanks (such as death date or stop date) are expected and do not make a record unusable.
+            </p>
+          </section>
+
+          <section class="quality-block quality-block-sep" aria-labelledby="duplicatesTitle">
+            <div class="section-head-line">
+              <h2 class="panel-title" id="duplicatesTitle">Exact duplicates removed</h2>
+              <span class="panel-meta">Removed during intake</span>
+            </div>
+            <div id="duplicatesChartSlot" class="chart-slot"></div>
+          </section>
+        </div>
+      </div>
+
+      <details class="atlas-details quality-details-bar" id="optionalMissingDetails">
+        <summary id="optionalMissingSummary">Optional missingness by field</summary>
+        <div class="details-body" id="optionalMissingSlot"></div>
+      </details>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════
+         VIEW 4: RESEARCH COHORT & VERIFICATION
+         ══════════════════════════════════════════════════ -->
+    <section class="view" id="view-cohort" data-view="cohort" aria-labelledby="cohortHeading">
+      <div class="view-header">
+        <div>
+          <div class="chapter-kicker">Chapter 04 · Narrowing to the study answer</div>
+          <h1 class="view-title" id="cohortHeading">Research cohort &amp; verification</h1>
+          <p class="view-desc">Exact four-step cohort attrition, cross-engine verification, and date-shift comparison.</p>
+        </div>
+        <a class="link-quiet" href="#/query">Next: Aggregate query →</a>
+      </div>
+
+      <!-- Exact four-step cohort counts always visible -->
+      <div class="cohort-steps-strip" id="cohortStepsStrip" role="list" aria-label="Exact four-step cohort counts"></div>
+
+      <div class="cohort-stage-grid">
+        <!-- Left: Two-scale honest attrition narrative (Full population -> Among those N) -->
+        <div class="cohort-story-col">
+          <div class="cohort-scale-block">
+            <div class="section-head-line">
+              <h2 class="panel-title">From all patients to eligible group</h2>
+              <span class="panel-meta">Full linear scale</span>
+            </div>
+            <div id="cohortPopulationStrip" class="chart-slot"></div>
+          </div>
+
+          <div class="cohort-zoom-connector" aria-hidden="true">
+            <svg viewBox="0 0 600 32" preserveAspectRatio="none" width="100%" height="32">
+              <path d="M 38 0 L 16 32 M 86 0 L 584 32" stroke="#B8AE9B" stroke-width="1.3" stroke-dasharray="4 4" fill="none"/>
+            </svg>
+          </div>
+
+          <div class="cohort-detail-frame" id="cohortDetailFrame">
+            <div class="cohort-detail-head">
+              <div>
+                <h2 class="panel-title" id="cohortDetailTitle">Among eligible patients</h2>
+                <p class="cohort-detail-sub" id="cohortDetailNote">Checking cohort retention…</p>
+              </div>
+              <div class="cohort-detail-kpi" id="cohortDetailKpi">—</div>
+            </div>
+            <div id="cohortDotsSlot" class="cohort-dots-wrap"></div>
+            <div class="cohort-detail-foot" id="cohortDetailFoot">
+              Aggregate marks only — no individual patient ordering, identity, or tooltips.
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: One clean verification statement + compact method list + Date-shift toggle -->
+        <aside class="cohort-verify-col">
+          <section class="cohort-aside-block" aria-labelledby="verifyTitle">
+            <div class="section-head-line">
+              <h2 class="panel-title" id="verifyTitle">Verification</h2>
+              <span class="build-tag mono" id="cohortBuildTag"></span>
+            </div>
+
+            <div class="verify-seal" id="cohortVerifySeal">
+              <span id="cohortVerifyText">Checking verification…</span>
+            </div>
+
+            <ul class="method-list" id="verifyMethodList" aria-label="Verification engine checks">
+              <li class="method-row">
+                <div>
+                  <div class="method-name">DuckDB</div>
+                  <div class="method-note">Primary query · patient set</div>
+                </div>
+                <div class="method-val" id="verDuckVal">—</div>
+              </li>
+              <li class="method-row">
+                <div>
+                  <div class="method-name">pandas</div>
+                  <div class="method-note" id="verPandasNote">Independent check · patient set</div>
+                </div>
+                <div class="method-val" id="verPandasVal">—</div>
+              </li>
+              <li class="method-row">
+                <div>
+                  <div class="method-name">raw SQL</div>
+                  <div class="method-note" id="verRawSqlNote">CSV check · total only (shares helpers)</div>
+                </div>
+                <div class="method-val" id="verRawSqlVal">—</div>
+              </li>
+            </ul>
+          </section>
+
+          <section class="cohort-aside-block cohort-aside-sep" aria-labelledby="shiftTitle">
+            <div class="section-head-line">
+              <h2 class="panel-title" id="shiftTitle">Date-shifting toggle</h2>
+              <span class="meta-chip" id="shiftOutcomeChip">—</span>
+            </div>
+
+            <div class="shift-dual-grid" role="radiogroup" aria-label="Select date-shift mode to inspect">
+              <button class="shift-card is-active" id="shiftUnshiftedCard" type="button" role="radio" aria-checked="true">
+                <div class="shift-card-top">
+                  <span class="shift-card-label">Unshifted</span>
+                  <span class="shift-pub-tag hidden" id="unshiftedPubTag">Published</span>
+                </div>
+                <div class="shift-card-val" id="shiftUnshiftedVal">—</div>
+                <div class="shift-card-sub">Original calendar dates</div>
+              </button>
+
+              <button class="shift-card" id="shiftShiftedCard" type="button" role="radio" aria-checked="false">
+                <div class="shift-card-top">
+                  <span class="shift-card-label">Shifted</span>
+                  <span class="shift-pub-tag hidden" id="shiftedPubTag">Published</span>
+                </div>
+                <div class="shift-card-val" id="shiftShiftedVal">—</div>
+                <div class="shift-card-sub">Up to 365 days in either direction</div>
+              </button>
+            </div>
+
+            <p class="prose-note" id="shiftHonestNote">
+              Computed on cleaned in-memory data reusing age at first metformin. Matching totals do not establish identical patient membership.
+            </p>
+          </section>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════
+         VIEW 5: AGGREGATE QUERY
+         ══════════════════════════════════════════════════ -->
+    <section class="view" id="view-query" data-view="query" aria-labelledby="queryHeading">
+      <div class="view-header">
+        <div>
+          <div class="chapter-kicker">Chapter 05 · Exploring patient intersections</div>
+          <h1 class="view-title" id="queryHeading">Aggregate query</h1>
+          <p class="view-desc">Query live distinct-patient counts via <span class="mono">GET /counts</span> with small-cell refusal.</p>
+        </div>
+        <a class="link-quiet" href="#/privacy">Next: Privacy &amp; scan →</a>
+      </div>
+
+      <div class="query-stage-grid">
+        <div class="query-composer-col">
+          <div class="section-head-line">
+            <h2 class="panel-title">Query composer</h2>
+            <label class="inline-check">
+              <input type="checkbox" id="qLiveToggle" checked>
+              <span>Live count</span>
+            </label>
+          </div>
+
+          <div class="pinned-examples" aria-label="Preset example queries">
+            <span class="pinned-label">Try a preset:</span>
+            <button class="example-pill" id="exampleSupportedBtn" type="button">Study filters without timing or age</button>
+            <button class="example-pill" id="exampleSuppressedBtn" type="button">HbA1c above 20%</button>
+          </div>
+
+          <div id="optionsNotice" class="banner banner-warn hidden" role="status"></div>
+
+          <form id="queryForm" novalidate>
+            <div class="query-grid">
+              <div class="qfield" data-field="condition">
+                <div class="qfield-head">
+                  <label class="qfield-label" for="qConditionSearch">Condition</label>
+                  <button class="qfield-mode" id="qConditionModeBtn" type="button">Custom code</button>
+                </div>
+                <div class="combobox" id="qConditionCombo">
+                  <input class="input-field combobox-input" id="qConditionSearch" type="text" placeholder="Search condition or code…" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="qConditionList" autocomplete="off">
+                  <button class="combobox-clear hidden" type="button" data-clear="condition" aria-label="Clear condition">×</button>
+                  <ul class="combobox-list hidden" id="qConditionList" role="listbox"></ul>
+                </div>
+                <input class="input-field mono hidden" id="qConditionCustom" type="text" placeholder="e.g. 44054006" autocomplete="off">
+              </div>
+
+              <div class="qfield" data-field="drug">
+                <div class="qfield-head">
+                  <label class="qfield-label" for="qDrugSearch">Drug</label>
+                  <button class="qfield-mode" id="qDrugModeBtn" type="button">Custom code</button>
+                </div>
+                <div class="combobox" id="qDrugCombo">
+                  <input class="input-field combobox-input" id="qDrugSearch" type="text" placeholder="Search generic drug name…" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="qDrugList" autocomplete="off">
+                  <button class="combobox-clear hidden" type="button" data-clear="drug" aria-label="Clear drug">×</button>
+                  <ul class="combobox-list hidden" id="qDrugList" role="listbox"></ul>
+                </div>
+                <input class="input-field mono hidden" id="qDrugCustom" type="text" placeholder="e.g. metformin" autocomplete="off">
+              </div>
+
+              <div class="qfield" data-field="lab">
+                <div class="qfield-head">
+                  <label class="qfield-label" for="qLabSearch">Lab test</label>
+                  <button class="qfield-mode" id="qLabModeBtn" type="button">Custom code</button>
+                </div>
+                <div class="combobox" id="qLabCombo">
+                  <input class="input-field combobox-input" id="qLabSearch" type="text" placeholder="Search lab name or LOINC…" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="qLabList" autocomplete="off">
+                  <button class="combobox-clear hidden" type="button" data-clear="lab" aria-label="Clear lab">×</button>
+                  <ul class="combobox-list hidden" id="qLabList" role="listbox"></ul>
+                </div>
+                <input class="input-field mono hidden" id="qLabCustom" type="text" placeholder="e.g. 4548-4" autocomplete="off">
+              </div>
+            </div>
+
+            <div class="threshold-bar">
+              <div class="qfield">
+                <label class="qfield-label" for="qOpSelect">Operator</label>
+                <select class="select-field select-full" id="qOpSelect" disabled>
+                  <option value="gt">&gt; greater than</option>
+                </select>
+              </div>
+              <div class="qfield">
+                <div class="qfield-head">
+                  <label class="qfield-label" for="qValueInput">Threshold</label>
+                  <span class="qfield-hint" id="qLabUnitHint">Select a lab test</span>
+                </div>
+                <input class="input-field mono" id="qValueInput" type="text" inputmode="decimal" placeholder="Optional cutoff" disabled autocomplete="off">
+              </div>
+              <div class="qbtn-row">
+                <button class="btn-secondary" id="queryResetBtn" type="button">Reset</button>
+                <button class="btn-primary" id="queryRunBtn" type="submit">Run query</button>
+              </div>
+            </div>
+          </form>
+
+          <div class="req-strip">
+            <span class="req-method">GET</span>
+            <span class="mono req-path" id="requestPreviewPath">/counts</span>
+          </div>
+
+          <section class="diff-risk-band" aria-labelledby="diffRiskTitle">
+            <div class="diff-risk-head">
+              <h2 class="sub-label-lg" id="diffRiskTitle">Differencing risk</h2>
+              <span class="meta-chip meta-chip-warn">Known limitation</span>
+            </div>
+            <p class="prose-body" id="differencingWarning">
+              Withholding counts below 10 stops direct small-cell disclosure, but overlapping permitted queries can still reveal a single patient by subtraction:
+            </p>
+            <div class="risk-eq mono">
+              count(A) − count(A ∧ B) = count(A without B)
+            </div>
+            <details class="atlas-details">
+              <summary>Planned defenses (not yet active)</summary>
+              <div class="details-body">
+                <ul class="plain-list">
+                  <li><strong>Differential privacy &amp; budget</strong> — calibrated noise with cumulative per-project accounting.</li>
+                  <li><strong>Query-history difference checks</strong> — detect near-identical cohort predicates across requests.</li>
+                  <li><strong>Authentication, rate limits &amp; audit logs</strong> — accountable access and immutable query history.</li>
+                  <li><strong>Approved query templates</strong> — restrict external access to pre-reviewed cohort definitions.</li>
+                </ul>
+              </div>
+            </details>
+          </section>
+        </div>
+
+        <aside class="query-result-col" aria-label="Query response">
+          <div class="result-panel state-idle" id="queryResultPanel" role="status" aria-live="polite" aria-atomic="true">
+            <div class="result-header">
+              <div class="result-icon" id="resultIcon"></div>
+              <div class="result-heading-block">
+                <div class="result-eyebrow" id="resultEyebrow">Ready</div>
+                <div class="result-title" id="resultTitle">Choose a filter or run a preset</div>
+              </div>
+            </div>
+
+            <div class="result-hero-line hidden" id="resultHeroLine">
+              <span class="result-big-num" id="resultBigNum"></span>
+              <span class="result-big-phrase" id="resultBigPhrase">patients matched these filters</span>
+            </div>
+
+            <p class="result-comparison hidden" id="resultComparison"></p>
+            <p class="result-body" id="resultBody">
+              Only options meeting the minimum distinct-patient threshold appear in the search lists. Use custom codes or extreme lab cutoffs to inspect refusals.
+            </p>
+
+            <details class="atlas-details result-tech-details hidden" id="resultTechDetails">
+              <summary>Technical details</summary>
+              <div class="details-body mono" id="resultTechBody"></div>
+            </details>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════
+         VIEW 6: PRIVACY & OUTPUT SCAN
+         ══════════════════════════════════════════════════ -->
+    <section class="view" id="view-privacy" data-view="privacy" aria-labelledby="privacyHeading">
+      <div class="view-header">
+        <div>
+          <div class="chapter-kicker">Chapter 06 · Protecting individual records</div>
+          <h1 class="view-title" id="privacyHeading">Privacy &amp; output scan</h1>
+          <p class="view-desc">Token-scan receipt, runtime-salted pseudonymization, and clear boundary between active and planned controls.</p>
+        </div>
+        <a class="link-quiet" href="#/overview">Back to overview →</a>
+      </div>
+
+      <!-- Scan receipt leads the view, with literal-match limitation adjacent -->
+      <section class="scan-receipt-hero" id="scanBanner" aria-labelledby="scanBannerTitle">
+        <div class="scan-receipt-main">
+          <div class="scan-banner-head">
+            <div class="scan-banner-icon" id="scanBannerIcon"></div>
+            <div>
+              <div class="scan-eyebrow">
+                <span>Output token scan receipt</span>
+                <span class="meta-chip" id="scanStatusChip">—</span>
+              </div>
+              <h2 class="scan-banner-title" id="scanBannerTitle">Reading scan receipt…</h2>
+            </div>
+          </div>
+          <p class="scan-receipt-line" id="scanReceiptLine">—</p>
+        </div>
+
+        <div class="scan-receipt-scope">
+          <strong>Literal-match limitations.</strong> Scans published artifacts for direct identifiers and the runtime salt, ignoring tokens shorter than 4 characters. Encoded or compressed content can escape literal byte matching.
+        </div>
+      </section>
+
+      <div class="privacy-ledger-grid">
+        <section class="privacy-col" aria-labelledby="pseudoTitle">
+          <div class="section-head-line">
+            <h2 class="panel-title" id="pseudoTitle">Pseudonymization &amp; field ledger</h2>
+            <span class="meta-chip meta-chip-teal">In use</span>
+          </div>
+
+          <dl class="plain-kv-list">
+            <div class="plain-kv-row">
+              <dt>Method</dt>
+              <dd class="mono" id="privacyMethod">—</dd>
+            </div>
+            <div class="plain-kv-row">
+              <dt>Salt source</dt>
+              <dd id="privacySaltSource">—</dd>
+            </div>
+          </dl>
+
+          <p class="lock-notice">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="5" y="11" width="14" height="9" rx="2" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M8 11V8a4 4 0 018 0v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span>Supplied externally at runtime. Never stored in the repository, logged, returned by the API, or displayed here.</span>
+          </p>
+
+          <div class="field-ledger-cols">
+            <div>
+              <h3 class="sub-label">Replaced with pseudonyms</h3>
+              <ul class="field-plain-list" id="replacedFieldsList"></ul>
+            </div>
+            <div>
+              <h3 class="sub-label">Dropped before publishing</h3>
+              <ul class="field-plain-list" id="droppedFieldsList"></ul>
+            </div>
+          </div>
+        </section>
+
+        <section class="privacy-col privacy-col-sep" aria-labelledby="controlsTitle">
+          <div class="section-head-line">
+            <h2 class="panel-title" id="controlsTitle">Control boundary</h2>
+            <span class="panel-meta">Active vs. future roadmap</span>
+          </div>
+
+          <div class="control-group control-group-active">
+            <div class="control-group-head">
+              <span class="meta-chip meta-chip-ok">In use</span>
+              <span class="panel-meta">Enforced on every run</span>
+            </div>
+            <ul class="control-plain-list">
+              <li>HMAC-SHA256 pseudonymization with runtime salt</li>
+              <li>Direct identifier columns dropped before publishing</li>
+              <li>Hard small-cell suppression (counts below <span id="privacyThresholdInline">10</span> withheld)</li>
+              <li>Literal output token scan across artifacts</li>
+              <li>Parameterized read-only SQL query endpoint</li>
+            </ul>
+          </div>
+
+          <div class="control-group control-group-planned">
+            <div class="control-group-head">
+              <span class="meta-chip">Planned</span>
+              <span class="panel-meta">Not yet active</span>
+            </div>
+            <ul class="control-plain-list">
+              <li>Differential privacy noise with query budget</li>
+              <li>Query-history differencing detection</li>
+              <li>User authentication, rate limits &amp; audit logs</li>
+              <li>Pre-approved query templates</li>
+            </ul>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>Dumroo Clinical Research Atlas · Local aggregate-only interface for synthetic datasets</span>
+      <span class="footer-right">
+        <span id="footerBuildId" class="mono"></span>
+        <span>Offline · Zero external requests</span>
+      </span>
+    </div>
+  </footer>
+
+  <script src="/static/charts.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -660,6 +660,7 @@ def test_comprehensive_privacy_no_identifier_or_salt_leak(tmp_path: pathlib.Path
         "observations": ["patient_id", "encounter_id", "date", "code", "value", "units"],
         "rejected": ["source_table", "row_number", "reason"],
         "audit": ["table", "rule", "action", "rows"],
+        "dashboard_build": ["build_id"],
     }
     hex32_re = re.compile(r"^[0-9a-f]{32}$")
     with duckdb.connect(str(out_dir / "clinical.duckdb"), read_only=True) as con:

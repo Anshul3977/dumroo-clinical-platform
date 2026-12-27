@@ -8,6 +8,7 @@ from pathlib import Path
 
 import duckdb
 
+from . import dashboard
 from .query_sql import research_cohort
 
 FIELDS = {
@@ -176,13 +177,14 @@ def configure(db, salt, shift):
 
     def days(raw: str) -> int:
         n = int(token("shift", raw), 16) % 730
-        return (n - 365 if n < 365 else n - 364) if shift else 0
+        return n - 365 if n < 365 else n - 364
 
     db.execute("CREATE TABLE categories(category_code VARCHAR, label VARCHAR)")
     db.executemany("INSERT INTO categories VALUES (?, ?)",
                    [(code, label) for code, labels in CATEGORIES.items() for label in labels])
     db.create_function("token", token)
-    db.create_function("days_offset", days, return_type="INTEGER")
+    db.create_function("full_offset", days, return_type="INTEGER")
+    db.create_function("days_offset", days if shift else lambda raw: 0, ["VARCHAR"], return_type="INTEGER")
     db.create_function("generic", lru_cache(8192)(generic), ["VARCHAR"], "VARCHAR")
     db.execute(f"""
         CREATE MACRO calendar(s) AS CASE WHEN regexp_full_match(s, '{DATE_PATTERN}')
@@ -232,8 +234,12 @@ def stage(db, table, path):
     """)
 
 
-def process(db, table, path, audit, shift):
+def process(db, table, path, audit, shift, stats, identifiers):
     stage(db, table, path)
+    if stats is not None:
+        dashboard.collect(db, table, identifiers)
+        if table == "observations":
+            stats["before"] = dashboard.units(db, "raw_rows")
     patients = table == "patients"
     labs = table == "observations"
     meds = table == "medications"
@@ -243,6 +249,8 @@ def process(db, table, path, audit, shift):
         ("(code IS NULL AND description IS NULL)" if meds else "code IS NULL"))
     if labs:
         required += " OR value IS NULL"
+    if stats is not None:
+        dashboard.completeness(db, table, required, stats)
     checks = {
         "duplicate": "dup",
         "missing_required_field": required,
@@ -322,6 +330,8 @@ def process(db, table, path, audit, shift):
         if db.execute(f"SELECT EXISTS(SELECT 1 FROM clean.{table} WHERE {outside})").fetchone()[0]:
             raise PipelineError("Shifted date outside years 0001–9999. No output published.")
     if labs:
+        if stats is not None:
+            dashboard.changes(db, UNIT_SQL, stats)
         transforms["suspected_globulin_mislabel"] = GLOBULIN
         transforms["suspected_protein_mislabel"] = PROTEIN
         transforms["category_retained"] = "label IS NOT NULL"
@@ -386,7 +396,7 @@ def validate_output(out, salt):
         raise PipelineError("Use an empty output directory")
 
 
-def _build(data, out, salt, shift):
+def _build(data, out, salt, shift, stats=None, identifiers=None):
     validate_output(out, salt)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     out.chmod(0o700)
@@ -396,7 +406,11 @@ def _build(data, out, salt, shift):
         db.execute("ATTACH '" + str(target).replace("'", "''") + "' AS clean")
         configure(db, salt, shift)
         for table in FIELDS:
-            process(db, table, data / f"{table}.csv", audit, shift)
+            process(db, table, data / f"{table}.csv", audit, shift, stats, identifiers)
+        if stats is not None:
+            stats["build_id"] = db.execute("SELECT uuid()::VARCHAR").fetchone()[0]
+            db.execute("CREATE TABLE clean.dashboard_build AS SELECT ? AS build_id", [stats["build_id"]])
+            dashboard.measure(db, shift, stats)
         for table in [*FIELDS, "rejected"]:
             db.table("clean." + table).write_csv(str(out / f"{table}.csv"), header=True)
         db.execute("USE clean")
@@ -417,7 +431,8 @@ def run(data, out, salt, shift=False):
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
         stage_dir = Path(tmp)
-        audit, cohort = _build(data, stage_dir, salt, shift)
+        stats, identifiers = {}, {salt.encode()}
+        audit, cohort = _build(data, stage_dir, salt, shift, stats, identifiers)
         independent = {pseudonym(salt, "patient", raw) for raw in cohort_from_raw(data)}
         if cohort != independent:
             raise ArithmeticError("Cross-check failed")
@@ -428,6 +443,7 @@ def run(data, out, salt, shift=False):
                         match=sql == pandas, suppressed=suppressed)
         (stage_dir / "research.json").write_text(json.dumps(research, indent=2))
         write_report(stage_dir, audit, research)
+        dashboard.publish(stage_dir, audit, stats, identifiers, shift, sql, pandas)
         for artifact in stage_dir.iterdir():
             artifact.chmod(0o600)
         stage_dir.replace(out)

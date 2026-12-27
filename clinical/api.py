@@ -16,6 +16,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import pathlib
@@ -25,9 +26,12 @@ from typing import Callable
 import duckdb
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import terminology
 from clinical.pipeline import generic as canonicalize_drug
 
 MIN_CELL_SIZE = 10
@@ -256,7 +260,7 @@ def _open_readonly(db_path: pathlib.Path | None) -> duckdb.DuckDBPyConnection:
 
 
 def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
-    app = FastAPI(title="Mini Clinical Data Platform Count API")
+    app = FastAPI(title="Mini Clinical Data Platform Count API", docs_url=None, redoc_url=None)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_handler(
@@ -277,6 +281,73 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
         return JSONResponse(
             status_code=500, content={"detail": INTERNAL_ERROR_DETAIL}
         )
+
+    web = pathlib.Path(__file__).with_name("web")
+    if web.is_dir():
+        app.mount("/static", StaticFiles(directory=web), name="static")
+
+    @app.get("/")
+    def index():
+        page = web / "index.html"
+        if page.is_file():
+            return FileResponse(page)
+        return JSONResponse({"detail": "Dashboard assets unavailable"}, status_code=503)
+
+    @app.get("/api/dashboard")
+    def dashboard():
+        path = db_path_provider()
+        if path and path.is_file():
+            try:
+                obj = json.loads(path.with_name("dashboard.json").read_text())
+                receipt = json.loads(path.with_name("scan.json").read_text())
+                with _open_readonly(path) as db:
+                    build_id, = db.execute("SELECT build_id FROM dashboard_build").fetchone()
+                if not build_id or obj["build_id"] != build_id or receipt["build_id"] != build_id:
+                    return JSONResponse({"detail": "Dashboard build mismatch"}, status_code=409)
+                if receipt["scan"]["status"] == "passed":
+                    obj["privacy"]["scan"] = receipt["scan"]
+                    return obj
+            except (OSError, ValueError, KeyError, TypeError, duckdb.Error):
+                pass
+        return JSONResponse({"detail": "Dashboard metadata unavailable"}, status_code=503)
+
+    @app.get("/api/options")
+    def options():
+        labels = {
+            "conditions": {**terminology.CONDITIONS, "44054006": "Diabetes", "59621000": "Hypertension"},
+            "drugs": {},
+            "labs": {**terminology.OBSERVATIONS, "4548-4": "HbA1c", "2339-0": "Blood glucose", "2345-7": "Serum glucose",
+                     "1558-6": "Fasting glucose", "29463-7": "Body weight", "8310-5": "Body temperature",
+                     "33914-3": "Estimated GFR", "1742-6": "ALT", "6768-6": "Alkaline phosphatase",
+                     "1920-8": "AST", "10834-0": "Globulin", "2885-2": "Total protein"},
+        }
+        result = {"operators": list(OP_MAP)}
+        try:
+            with _open_readonly(db_path_provider()) as db:
+                for key, table, field in (("conditions", "conditions", "code"),
+                                          ("drugs", "medications", "drug"),
+                                          ("labs", "observations", "code")):
+                    unit = "CASE WHEN count(DISTINCT coalesce(lower(units),''))=1 THEN min(units) END" if key == "labs" else "NULL"
+                    rows = db.execute(f"""
+                        SELECT {field}, {unit} FROM {table}
+                        WHERE length({field}) BETWEEN 1 AND ?
+                        GROUP BY 1 HAVING count(DISTINCT patient_id) >= ?
+                    """, [MAX_PARAM_LEN, MIN_CELL_SIZE]).fetchall()
+                    items = []
+                    for value, units in rows:
+                        if key == "drugs" and value not in terminology.DRUGS:
+                            continue
+                        if key != "drugs" and value not in labels[key] and not re.fullmatch(r"[0-9]+(?:-[0-9]+)?", value):
+                            continue
+                        label = value.capitalize() if key == "drugs" else labels[key].get(value, value)
+                        item = dict(value=value, label=label)
+                        if key == "labs":
+                            item["unit"] = units
+                        items.append(item)
+                    result[key] = sorted(items, key=lambda i: (i["label"].casefold(), i["value"]))
+        except (FileNotFoundError, duckdb.Error):
+            return JSONResponse({"detail": DB_UNAVAILABLE_DETAIL}, status_code=503)
+        return result
 
     @app.get("/health")
     def health() -> dict[str, str]:

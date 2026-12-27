@@ -14,14 +14,16 @@ def main():
     ingest.add_argument("--salt", default=os.getenv("CLINICAL_SALT"))
     ingest.add_argument("--shift-dates", action="store_true")
     serve = commands.add_parser("serve")
-    serve.add_argument("--db", required=True)
+    source = serve.add_mutually_exclusive_group(required=True)
+    source.add_argument("--db")
+    source.add_argument("--out")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     if args.command == "serve":
         import uvicorn
         from .api import create_app
-        uvicorn.run(create_app(args.db), host=args.host, port=args.port, access_log=False)
+        uvicorn.run(create_app(args.db or os.path.join(args.out, "clinical.duckdb")), host=args.host, port=args.port, access_log=False)
     else:
         if not args.salt or not args.salt.strip():
             parser.error("Provide CLINICAL_SALT or --salt")

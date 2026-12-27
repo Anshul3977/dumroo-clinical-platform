@@ -15,12 +15,28 @@ read -rs -p 'Private random salt: ' CLINICAL_SALT
 export CLINICAL_SALT
 python -m clinical run --data ../data --out ../results --shift-dates
 unset CLINICAL_SALT
-python -m clinical serve --db ../results/clinical.duckdb --host 127.0.0.1 --port 8000
+python -m clinical serve --out ../results --host 127.0.0.1 --port 8000
 ```
 
 Supply a high-entropy secret from a password manager and reuse it only for intended linkages. The optional --salt overrides the environment and can expose the secret in shell history or process listings. Empty or whitespace-only salts fail. Omit --shift-dates to retain calendar dates.
 
 Point --data at the folder containing patients.csv, conditions.csv, medications.csv and observations.csv or its parent if named coherent-clinical-data-csv. Use a new or empty output directory on a local POSIX filesystem. Parent directories may be symlinks, but the output directory itself must not be a symlink. The CLI stages results privately beside the destination, then replaces the empty directory after cross-checking. The published directory has mode 0700 and files have mode 0600. Allow enough RAM for the largest table and window operations. DuckDB raw staging is in memory with spilling disabled.
+
+Open http://127.0.0.1:8000/ for the local dashboard. The server serves clinical/web/index.html and mounts clinical/web at /static/. Specify exactly one of `--out ../results` or `--db ../results/clinical.duckdb`. Host and port default to 127.0.0.1 and 8000. Use only trusted pipeline outputs. Older outputs without dashboard.json return HTTP 503 for /api/dashboard. The /api/options endpoint lists codes and drugs seen in at least ten distinct patients. Patient counts below ten, including zero, are hidden. Operational row totals remain visible, including patient-table row counts that can reveal the size of a small dataset. The charts hide breakdowns with small complements, but published totals can still be subtracted.
+
+Each CLI run stores the same random build ID in DuckDB's `dashboard_build` table, `dashboard.json` and `scan.json`. The dashboard endpoint merges the scan receipt only for a matching build. Mismatches return HTTP 409 and missing or legacy evidence returns 503. Counts and options remain independently available with a compatible database. Build IDs detect accidental mixing and cannot authenticate files or detect in-place edits. Options use a reviewed local vocabulary adapted from MITRE Coherent synthetic terminology (CC BY 4.0). Unknown numeric codes can appear as codes. Unreviewed drug names and other free text are excluded from suggestions. Custom filters remain available.
+
+### Reading the quality measures
+
+- `required_completeness` counts input rows with all required fields present after trimming, including duplicates and rows later rejected for invalid values. Medication code or description suffices. `optional_missingness` uses the same all-input denominator per table for each optional ingestion field. Absent optional columns count as entirely missing. This measures recorded presence without inferring clinical applicability. Empty denominators yield null percentages.
+- Legacy `completeness` counts accepted rows with no blank source fields, including optional fields. `conversion_breakdown` counts changed labels on accepted observations, including spelling changes and removal of categorical units. A change need not rescale the number. Missing denotes no unit and Other groups unreviewed labels. HbA1c before counts include rejected rows. The exclusions list uses each excluded row's first applicable rule, including duplicate removal.
+- DuckDB and pandas must agree on patient sets. The raw SQL check uses DuckDB on trimmed CSVs, shares calendar and drug helpers and compares counts only. Verification requires all three counts to agree. A second in-memory query offsets cleaned event dates in the opposite mode while retaining age at prescription. Equal counts alone do not establish identical membership.
+
+### Publication scan
+
+For fast scans install GCC with OpenMP support and use an output filesystem that permits running temporary executables. The CLI compiles clinical/scan.c in a private temporary directory on each run. It sends length-prefixed patterns over stdin, indexes four- and eight-byte prefixes, then compares candidate bytes exactly across overlapping blocks. GNU grep is the slower fallback when GCC is absent or a pattern is shorter than four bytes. Compilation errors abort publication. The CLI searches final staged bytes, including DuckDB, dashboard metadata and the separate success receipt. It also reads each published DuckDB table back into private temporary text files for matching against logical values. Allow space for this additional export. A match or scan error aborts publication. The receipt is staged before scanning and no serialized output is rewritten afterwards.
+
+Patterns include the runtime salt and distinct trimmed patient IDs, first, last and maiden names, street addresses, SSNs, driver and passport identifiers, encounters and payers from the four inputs. Identifiers under four characters are skipped. Matching uses literal case-sensitive substrings. Common identifiers can collide with audit labels or binary bytes. A pass means no checked token matched. Unchecked fields, transformed or encoded strings, differing case, escaped text and indirect identifiers can escape detection. This is no guarantee of anonymity.
 
 In a second terminal try these aggregate requests.
 
@@ -34,7 +50,7 @@ The general filters intersect at patient level. Only /research applies the age a
 
 ## Inspect a run
 
-The directory contains clinical.duckdb, four clean CSV exports, rejected.csv, audit.json, research.json and data_quality.md. The database also includes rejected and audit tables. Rejection row numbers start at one after the header. Each excluded record has one primary reason. The rejected total includes duplicate removals. Transformation counts cover accepted rows and may overlap.
+The directory contains clinical.duckdb, four clean CSV exports, rejected.csv, audit.json, research.json, dashboard.json, scan.json and data_quality.md. The database also includes rejected and audit tables. Rejection row numbers start at one after the header. Each excluded record has one primary reason. The rejected total includes duplicate removals. Transformation counts cover accepted rows and may overlap.
 
 - Read strings with case-insensitive headers. Trim Unicode whitespace and treat blanks as null. In audit.json and the audit table, blank_retained counts each accepted row once if any supplied CSV field was missing, empty or whitespace-only, including fields later dropped. Absent headers do not count. This rule can overlap other transformations. Keep the first exact trimmed record across all columns. Distinct records remain separate even if they normalize identically.
 - Missing required columns fail the run. After duplicates, check missing required fields, then invalid required dates and invalid nonblank death dates. Clear and audit invalid optional STOP dates to preserve the first START. Audit reversed dates without dropping rows. Require ID and birth date for patients, patient and event date for clinical rows, a code for conditions and labs, a value for labs and either code or description for drugs. Quarantine every ID with distinct trimmed patient records, even when one record is incomplete or invalid, and then reject clinical rows without an accepted patient.
