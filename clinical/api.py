@@ -28,11 +28,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from clinical.crosscheck import normalize_drug
+from clinical.pipeline import generic as canonicalize_drug
 
 MIN_CELL_SIZE = 10
 SUPPRESSED_DETAIL = "Count suppressed: fewer than 10 patients"
 INVALID_PARAMS_DETAIL = "Invalid query parameters"
+UNIT_CONFLICT_DETAIL = "Incompatible or noncanonical lab units"
 DB_UNAVAILABLE_DETAIL = "Database unavailable"
 INTERNAL_ERROR_DETAIL = "Internal server error"
 
@@ -45,9 +46,26 @@ OP_MAP: dict[str, str] = {
     "eq": "=",
 }
 MAX_PARAM_LEN = 200
-_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_NUMERIC_PATTERN = r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"
+_NUMERIC_RE = re.compile(_NUMERIC_PATTERN)
+_WS_RE = re.compile(r"\s+")
 
-_RESEARCH_SQL = """
+CANONICAL_LAB_UNITS: dict[str, str] = {
+    "4548-4": "%",
+    "2339-0": "mg/dL",
+    "2345-7": "mg/dL",
+    "1558-6": "mg/dL",
+    "29463-7": "kg",
+    "8310-5": "C",
+    "33914-3": "mL/min/{1.73_m2}",
+    "1742-6": "U/L",
+    "6768-6": "U/L",
+    "1920-8": "U/L",
+    "10834-0": "g/dL",
+    "2885-2": "g/dL",
+}
+
+_RESEARCH_SQL = f"""
 WITH metformin_rows AS (
     SELECT patient_id, start, age_at_start
     FROM medications
@@ -72,8 +90,9 @@ elevated_hba1c AS (
     JOIN first_metformin fm ON fm.patient_id = o.patient_id
     WHERE o.code = '4548-4'
       AND LOWER(TRIM(o.units)) IN ('%', 'percent')
-      AND isfinite(TRY_CAST(o.value AS DOUBLE))
-      AND TRY_CAST(o.value AS DOUBLE) > 5.7
+      AND regexp_full_match(TRIM(o.value), '{_NUMERIC_PATTERN}')
+      AND isfinite(TRY_CAST(TRIM(o.value) AS DOUBLE))
+      AND TRY_CAST(TRIM(o.value) AS DOUBLE) > 5.7
       AND o.date > fm.first_start
 )
 SELECT COUNT(DISTINCT fm.patient_id)
@@ -141,11 +160,8 @@ def _parse_counts_query(
 
     drug: str | None = None
     if "drug" in seen_keys:
-        raw_drug = _clean_text_param(params["drug"])
-        if raw_drug is None:
-            return None
-        drug = normalize_drug(raw_drug)
-        if not drug:
+        drug = _clean_text_param(params["drug"])
+        if drug is None:
             return None
 
     lab: str | None = None
@@ -183,6 +199,54 @@ def _parse_counts_query(
         return None
 
     return (condition, drug, lab, op, value)
+
+
+def _resolve_drug_param(con: duckdb.DuckDBPyConnection, raw_drug: str) -> str | None:
+    """Match an exact stored drug name case-insensitively (trimmed and whitespace-
+    collapsed) first; otherwise fall back to clinical.pipeline.generic.
+    """
+    collapsed = _WS_RE.sub(" ", raw_drug).strip().lower()
+    if not collapsed:
+        return None
+    row = con.execute(
+        "SELECT 1 FROM medications WHERE LOWER(drug) = ? LIMIT 1",
+        [collapsed],
+    ).fetchone()
+    if row is not None:
+        return collapsed
+    canonical = canonicalize_drug(raw_drug).strip().lower()
+    return canonical or None
+
+
+def _has_incompatible_lab_units(con: duckdb.DuckDBPyConnection, lab: str) -> bool:
+    """Return True if numeric observations for `lab` have mixed distinct units
+    or if a known lab code uses a noncanonical unit (treating literal 'null' as missing).
+    """
+    rows = con.execute(
+        f"""
+        SELECT DISTINCT
+            CASE
+                WHEN units IS NULL OR LOWER(TRIM(units)) IN ('', 'null') THEN NULL
+                ELSE LOWER(TRIM(units))
+            END AS norm_unit
+        FROM observations
+        WHERE code = ?
+          AND regexp_full_match(TRIM(value), '{_NUMERIC_PATTERN}')
+          AND isfinite(TRY_CAST(TRIM(value) AS DOUBLE))
+        """,
+        [lab],
+    ).fetchall()
+    unit_set = {r[0] for r in rows}
+    if not unit_set:
+        return False
+    if len(unit_set) > 1:
+        return True
+    canonical = CANONICAL_LAB_UNITS.get(lab)
+    if canonical is not None:
+        only_unit = next(iter(unit_set))
+        if only_unit is None or only_unit != canonical.lower():
+            return True
+    return False
 
 
 def _open_readonly(db_path: pathlib.Path | None) -> duckdb.DuckDBPyConnection:
@@ -242,51 +306,64 @@ def _build_app(db_path_provider: Callable[[], pathlib.Path | None]) -> FastAPI:
         parsed = _parse_counts_query(request)
         if parsed is None:
             return _invalid_params_response()
-        condition, drug, lab, op, value = parsed
-
-        clauses: list[str] = []
-        sql_params: list[str | float] = []
-
-        if condition is not None:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM conditions c "
-                "WHERE c.patient_id = p.patient_id AND c.code = ?)"
-            )
-            sql_params.append(condition)
-
-        if drug is not None:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM medications m "
-                "WHERE m.patient_id = p.patient_id AND LOWER(m.drug) = ?)"
-            )
-            sql_params.append(drug)
-
-        if lab is not None:
-            if value is not None:
-                sql_op = OP_MAP[op]
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM observations o "
-                    "WHERE o.patient_id = p.patient_id AND o.code = ? "
-                    "AND isfinite(TRY_CAST(o.value AS DOUBLE)) "
-                    f"AND TRY_CAST(o.value AS DOUBLE) {sql_op} ?)"
-                )
-                sql_params.append(lab)
-                sql_params.append(value)
-            else:
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM observations o "
-                    "WHERE o.patient_id = p.patient_id AND o.code = ?)"
-                )
-                sql_params.append(lab)
-
-        sql = (
-            "SELECT COUNT(DISTINCT p.patient_id) FROM patients p WHERE "
-            + " AND ".join(clauses)
-        )
+        condition, raw_drug, lab, op, value = parsed
 
         try:
             db_path = db_path_provider()
             with _open_readonly(db_path) as con:
+                drug: str | None = None
+                if raw_drug is not None:
+                    drug = _resolve_drug_param(con, raw_drug)
+                    if drug is None:
+                        return _invalid_params_response()
+
+                if lab is not None and value is not None:
+                    if _has_incompatible_lab_units(con, lab):
+                        return JSONResponse(
+                            status_code=409,
+                            content={"detail": UNIT_CONFLICT_DETAIL},
+                        )
+
+                clauses: list[str] = []
+                sql_params: list[str | float] = []
+
+                if condition is not None:
+                    clauses.append(
+                        "EXISTS (SELECT 1 FROM conditions c "
+                        "WHERE c.patient_id = p.patient_id AND c.code = ?)"
+                    )
+                    sql_params.append(condition)
+
+                if drug is not None:
+                    clauses.append(
+                        "EXISTS (SELECT 1 FROM medications m "
+                        "WHERE m.patient_id = p.patient_id AND LOWER(m.drug) = ?)"
+                    )
+                    sql_params.append(drug)
+
+                if lab is not None:
+                    if value is not None:
+                        sql_op = OP_MAP[op]
+                        clauses.append(
+                            "EXISTS (SELECT 1 FROM observations o "
+                            "WHERE o.patient_id = p.patient_id AND o.code = ? "
+                            f"AND regexp_full_match(TRIM(o.value), '{_NUMERIC_PATTERN}') "
+                            "AND isfinite(TRY_CAST(TRIM(o.value) AS DOUBLE)) "
+                            f"AND TRY_CAST(TRIM(o.value) AS DOUBLE) {sql_op} ?)"
+                        )
+                        sql_params.append(lab)
+                        sql_params.append(value)
+                    else:
+                        clauses.append(
+                            "EXISTS (SELECT 1 FROM observations o "
+                            "WHERE o.patient_id = p.patient_id AND o.code = ?)"
+                        )
+                        sql_params.append(lab)
+
+                sql = (
+                    "SELECT COUNT(DISTINCT p.patient_id) FROM patients p WHERE "
+                    + " AND ".join(clauses)
+                )
                 row = con.execute(sql, sql_params).fetchone()
                 count = int(row[0]) if row and row[0] is not None else 0
         except (FileNotFoundError, duckdb.IOException):

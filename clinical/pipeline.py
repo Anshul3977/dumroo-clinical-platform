@@ -8,7 +8,7 @@ from pathlib import Path
 
 import duckdb
 
-from .query_sql import research_count
+from .query_sql import research_cohort
 
 FIELDS = {
     "patients": "id birthdate deathdate gender first last prefix suffix maiden address city state zip",
@@ -126,30 +126,53 @@ DATE_PATTERN = (r"([0-9]{4}/[0-9]{2}/[0-9]{2}|[0-9]{4}-[0-9]{2}-[0-9]{2}"
                 r"(Z|[+-]([01][0-9]|2[0-3]):?[0-5][0-9])?)?)")
 
 
+class PipelineError(ValueError):
+    """Only fixed, safe messages may be displayed by the CLI."""
+
+
+METFORMIN = re.compile(r"\b(?:" + "|".join(DRUGS["metformin"].split()) + r")\b")
+NEGATION = re.compile(r"\b(?:non|no|without|not)[\s-]+$")
+
+
 def generic(description):
+    # Repeat until removing formulation details exposes no further aliases.
+    while True:
+        normalized = _normalize(description)
+        if normalized == description:
+            return normalized
+        description = normalized
+
+
+def _normalize(description):
     text = " ".join(description.lower().split())
-    if any(re.search(r"\b" + alias + r"\b", text) for alias in DRUGS["metformin"].split()):
+    if any(not NEGATION.search(text[:m.start()]) for m in METFORMIN.finditer(text)):
         return "metformin"
     text = re.sub(r"\[[^\]]*\]", "", text).strip() or text.strip("[]")
     text = text.replace("vitamin b 12", "vitamin b12").replace("hydrocholoride", "hydrochloride")
     names = []
-    for part in re.split(r"\s+/\s+", text):
+    for part in re.split(r"\s*/(?!\s*(?:ml\b|actuat\b|hr\b|h\b|day\b|g\b|kg\b|[0-9]))\s*", text):
         part = re.sub(r"^(?:(?:nda\d+|abuse-deterrent|\d+(?:\.\d+)?\s*"
                       r"(?:hr|actuat|mcg|mg|g|ml))\s+)+", "", part)
         name = re.split(r"\s+(?:\d|oral\b|tablet\b|capsule\b|injection\b|transdermal\b)", part)[0]
         name = re.sub(r" (?:hydrochloride|modified|macrocrystals)$", "", name)
+        name = {"losartan potassium": "losartan", "levothyroxine sodium": "levothyroxine"}.get(name, name)
         for drug, variants in DRUGS.items():
             if name == drug or name in variants.split():
                 name = drug
                 break
-        names.append(name)
+        if name.strip():
+            names.append(name.strip())
     return " / ".join(names)
+
+
+def pseudonym(salt, domain, raw):
+    return hmac.new(salt.encode(), (domain + "\0" + raw).encode(),
+                    hashlib.sha256).hexdigest()[:32]
 
 
 def configure(db, salt, shift):
     def token(domain: str, raw: str) -> str:
-        return hmac.new(salt.encode(), (domain + "\0" + raw).encode(),
-                        hashlib.sha256).hexdigest()[:32]
+        return pseudonym(salt, domain, raw)
 
     def days(raw: str) -> int:
         n = int(token("shift", raw), 16) % 730
@@ -169,7 +192,20 @@ def configure(db, salt, shift):
     """)
 
 
+REQUIRED = {
+    "patients": {"id", "birthdate"},
+    "conditions": {"start", "patient", "code"},
+    "medications": {"start", "patient"},
+    "observations": {"date", "patient", "code", "value"},
+}
+# RE2 equivalent of Python str.strip().
+SPACE = r"[\p{Z}\x09-\x0d\x1c-\x1f\x{85}]"
+NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+
+
 def stage(db, table, path):
+    if not path.is_file():
+        raise PipelineError(f"Missing {table}.csv")
     db.execute("""CREATE OR REPLACE VIEW source_rows AS SELECT * FROM read_csv(
         '""" + str(path).replace("'", "''") + """', header=true, all_varchar=true,
         delim=',', quote='"', escape='"', parallel=false)""")
@@ -178,12 +214,14 @@ def stage(db, table, path):
     for col in columns:
         q = '"' + col.replace('"', '""') + '"'
         quoted.append(q)
-        trimmed.append(fr"""nullif(regexp_replace({q}, '^\s+|\s+$', '', 'g'), '') AS {q}""")
+        trimmed.append(fr"""nullif(regexp_replace({q}, '^{SPACE}+|{SPACE}+$', '', 'g'), '') AS {q}""")
     fields = FIELDS[table].split()
     available = {s.lower() for s in columns}
+    if REQUIRED[table] - available or (table == "medications" and not {"description", "code"} & available):
+        raise PipelineError(f"Missing required columns in {table}.csv")
     selected = [c if c in available else f"NULL::VARCHAR AS {c}" for c in fields]
     blanks = " OR ".join(f"{q} IS NULL" for q in quoted)
-    whitespace = " OR ".join(fr"regexp_matches({q}, '^\s|\s$')" for q in quoted)
+    whitespace = " OR ".join(fr"regexp_matches({q}, '^{SPACE}|{SPACE}$')" for q in quoted)
     db.execute(f"""
         CREATE OR REPLACE TABLE raw_rows AS
         WITH trimmed AS (SELECT {','.join(trimmed)}, ({whitespace}) AS _trimmed FROM source_rows),
@@ -208,7 +246,7 @@ def process(db, table, path, audit, shift):
     checks = {
         "duplicate": "dup",
         "missing_required_field": required,
-        "invalid_date": " OR ".join(f"({d} IS NOT NULL AND d_{d} IS NULL)" for d in dates),
+        "invalid_date": " OR ".join(f"({d} IS NOT NULL AND d_{d} IS NULL)" for d in dates if d != "stop"),
         **({"conflicting_patient_id": "conflict"} if patients else {"unknown_patient": "pid IS NULL"}),
     }
     extras = [f"calendar({d}) AS d_{d}" for d in dates]
@@ -219,11 +257,14 @@ def process(db, table, path, audit, shift):
         join = "LEFT JOIN identities ON patient=raw_id"
     if labs:
         join += " LEFT JOIN categories ON code=category_code AND value=label"
-        extras.extend(["try_cast(value AS DOUBLE) AS num", "lower(units) AS u"])
+        extras.extend([f"CASE WHEN regexp_full_match(value, '{NUMBER}') THEN try_cast(value AS DOUBLE) END AS num",
+                       "nullif(lower(units),'null') AS u"])
         checks.update({
             "non_numeric_observation": "(num IS NULL AND label IS NULL) OR NOT isfinite(num)",
             "invalid_hba1c_value": "code='4548-4' AND num<=0",
             "invalid_hba1c_unit": "code='4548-4' AND coalesce(u,'') NOT IN ('%','percent','mmol/mol')",
+            "unsupported_unit": f"num IS NOT NULL AND ({UNIT_SQL}) IS NULL AND (code IN ({KNOWN}) OR u IS NOT NULL)",
+            "conversion_overflow": f"NOT isfinite({VALUE_SQL})",
         })
     cases = " ".join(f"WHEN {expr} THEN '{rule}'" for rule, expr in checks.items())
     db.execute(f"""
@@ -241,7 +282,11 @@ def process(db, table, path, audit, shift):
         "date_shifted": str(shift),
         "patient_pseudonymized": "true",
     }
+    if not labs and not patients:
+        transforms["invalid_stop_cleared"] = "stop IS NOT NULL AND d_stop IS NULL"
+        transforms["stop_before_start"] = "d_stop < d_start"
     if patients:
+        transforms["death_before_birth"] = "d_deathdate < d_birthdate"
         db.execute("""
             CREATE TABLE identities AS SELECT id raw_id, token('patient',id) pid,
                 days_offset(id) delta, d_birthdate dob FROM valid
@@ -256,11 +301,15 @@ def process(db, table, path, audit, shift):
         transforms["encounter_pseudonymized"] = "encounter IS NOT NULL"
         projection = "pid patient_id, token('encounter', encounter) encounter_id, "
         if not labs:
-            projection += 'd_start+delta AS "start", d_stop+delta AS "stop", code, '
+            projection += 'd_start+delta AS "start", d_stop+delta AS "stop", code AS code, '
         if meds:
-            transforms["drug_normalized"] = "description IS DISTINCT FROM generic(description)"
+            transforms["drug_normalized"] = (
+                "description IS DISTINCT FROM generic(description) OR (description IS NULL AND code='860975')"
+            )
+            transforms["metformin_code_conflict"] = "code='860975' AND generic(description)<>'metformin'"
             projection += """
-                generic(description) drug,
+                CASE WHEN description IS NULL AND code='860975' THEN 'metformin'
+                     ELSE generic(description) END drug,
                 (year(d_start)-year(dob)-(strftime(d_start,'%m%d')<strftime(dob,'%m%d'))::INT)::INT
                  age_at_start FROM valid"""
         elif labs:
@@ -268,7 +317,13 @@ def process(db, table, path, audit, shift):
         else:
             projection += "CASE WHEN code='44054006' THEN 'Diabetes' END AS description FROM valid"
     db.execute(f"CREATE TABLE clean.{table} AS SELECT {projection}")
+    if shift:
+        outside = " OR ".join(f'year("{d}") NOT BETWEEN 1 AND 9999' for d in dates)
+        if db.execute(f"SELECT EXISTS(SELECT 1 FROM clean.{table} WHERE {outside})").fetchone()[0]:
+            raise PipelineError("Shifted date outside years 0001–9999. No output published.")
     if labs:
+        transforms["suspected_globulin_mislabel"] = GLOBULIN
+        transforms["suspected_protein_mislabel"] = PROTEIN
         transforms["category_retained"] = "label IS NOT NULL"
         transforms["unit_normalized"] = "units IS DISTINCT FROM (" + UNIT_SQL + ")"
     counts = dict(db.execute("SELECT reason,count(*) FROM reviewed GROUP BY reason").fetchall())
@@ -285,32 +340,55 @@ def process(db, table, path, audit, shift):
 
 
 GLUCOSE = "code IN ('2339-0','2345-7','1558-6')"
+KNOWN = "'33914-3','1742-6','6768-6','1920-8','10834-0','2885-2','4548-4','2339-0','2345-7','1558-6','29463-7','8310-5'"
+GLOBULIN = "code='10834-0' AND u='g/l' AND num>0 AND num<10"
+PROTEIN = "code='2885-2' AND u='g/dl' AND num>20"
 UNIT_SQL = f"""
 CASE WHEN label IS NOT NULL THEN NULL
  WHEN code='33914-3' AND u IN ('ml/min','ml/min/{{1.73_m2}}') THEN 'mL/min/{{1.73_m2}}'
  WHEN code IN ('1742-6','6768-6','1920-8') AND u IN ('u/l','[iu]/l') THEN 'U/L'
- WHEN code='10834-0' AND u IN ('g/dl','g/l') THEN 'g/dL'
+ WHEN code IN ('10834-0','2885-2') AND u IN ('g/dl','g/l') THEN 'g/dL'
  WHEN code='4548-4' THEN '%'
  WHEN {GLUCOSE} AND u IN ('mmol/l','mg/dl') THEN 'mg/dL'
- WHEN code='29463-7' AND u IN ('lb','lbs','[lb_av]','kg') THEN 'kg'
+ WHEN code='29463-7' AND u IN ('lb','lbs','[lb_av]','kg','g') THEN 'kg'
  WHEN code='8310-5' AND u IN ('f','°f','[degf]','c','°c','cel') THEN 'C'
- ELSE units END"""
-LAB_SQL = f"""
-d_date+delta AS "date", code,
-coalesce(label, cast(CASE WHEN code='10834-0' AND u='g/l' THEN num/10
+ WHEN code IN ({KNOWN}) THEN NULL
+ WHEN u IN ('{{score}}','kg/m2','pg/ml','mg/g','ku/l','ng/dl','m[iu]/l','10*6/ul','u/l','ug/l',
+            '{{#}}','[iu]/l','/min','a','ratio','mg/dl','ml/min','ml/min/{{1.73_m2}}','pg','cm',
+            'kg','fl','mm[hg]','%','{{t-score}}','cel','ug/dl','g/l','ph','k/ul','units','mmol/l',
+            '10*3/ul','g/dl','{{nominal}}','mm','ng/ml','{{count}}','mmhg','mg/l','g','mg','l','ml')
+ THEN units END"""
+VALUE_SQL = f"""
+CASE WHEN {GLOBULIN} THEN num
+ WHEN (code IN ('10834-0','2885-2') AND u='g/l') OR ({PROTEIN}) THEN num/10
+ WHEN code='29463-7' AND u='g' THEN num/1000
  WHEN code='4548-4' AND u='mmol/mol' THEN num/10.929+2.15
  WHEN {GLUCOSE} AND u='mmol/l' THEN num*18.0182
  WHEN code='29463-7' AND u IN ('lb','lbs','[lb_av]') THEN num*0.45359237
  WHEN code='8310-5' AND u IN ('f','°f','[degf]') THEN (num-32)*5/9
- ELSE num END AS VARCHAR)) AS "value", {UNIT_SQL} AS units FROM valid"""
+ ELSE num END"""
+LAB_SQL = f"""
+d_date+delta AS "date", code AS code,
+coalesce(label, cast({VALUE_SQL} AS VARCHAR)) AS "value", {UNIT_SQL} AS units FROM valid"""
 
 
 def build(data, out, salt, shift=False):
-    if not salt:
-        raise ValueError("Salt required")
+    audit, cohort = _build(data, out, salt, shift)
+    return audit, len(cohort)
+
+
+def validate_output(out, salt):
+    if not salt or not salt.strip():
+        raise PipelineError("Nonblank salt required")
+    if out.is_symlink():
+        raise PipelineError("Output directory must not be a symbolic link")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise PipelineError("Use an empty output directory")
+
+
+def _build(data, out, salt, shift):
+    validate_output(out, salt)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if out.is_symlink() or any(out.iterdir()):
-        raise ValueError("Use an empty output directory")
     out.chmod(0o700)
     audit = {"tables": {}, "rules": []}
     target = out / "clinical.duckdb"
@@ -322,32 +400,32 @@ def build(data, out, salt, shift=False):
         for table in [*FIELDS, "rejected"]:
             db.table("clean." + table).write_csv(str(out / f"{table}.csv"), header=True)
         db.execute("USE clean")
-        count = research_count(db)
+        cohort = research_cohort(db)
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
-    return audit, count
+    return audit, cohort
 
 
 def run(data, out, salt, shift=False):
-    from .crosscheck import count_from_raw
+    data, out = Path(data), Path(out)
+    validate_output(out, salt)
+    from .crosscheck import cohort_from_raw
     from .report import write_report
     from tempfile import TemporaryDirectory
 
-    data, out = Path(data), Path(out)
     if not (data / "patients.csv").exists():
         data /= "coherent-clinical-data-csv"
-    if out.exists() and any(out.iterdir()):
-        raise ValueError("Use an empty output directory")
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
         stage_dir = Path(tmp)
-        audit, sql = build(data, stage_dir, salt, shift)
-        pandas = int(count_from_raw(data))
+        audit, cohort = _build(data, stage_dir, salt, shift)
+        independent = {pseudonym(salt, "patient", raw) for raw in cohort_from_raw(data)}
+        if cohort != independent:
+            raise ArithmeticError("Cross-check failed")
+        sql, pandas = len(cohort), len(independent)
         suppressed = min(sql, pandas) < 10
         research = dict(duckdb_count=None if suppressed else sql,
                         pandas_count=None if suppressed else pandas,
                         match=sql == pandas, suppressed=suppressed)
-        if sql != pandas:
-            raise ArithmeticError("Cross-check failed")
         (stage_dir / "research.json").write_text(json.dumps(research, indent=2))
         write_report(stage_dir, audit, research)
         for artifact in stage_dir.iterdir():

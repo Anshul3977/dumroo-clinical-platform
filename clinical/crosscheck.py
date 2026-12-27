@@ -18,33 +18,38 @@ import pandas as pd
 
 DIABETES_CODE = "44054006"
 HBA1C_CODE = "4548-4"
+METFORMIN_CODE = "860975"
 HBA1C_THRESHOLD = 5.7
 MIN_AGE = 18
 SUBFOLDER_NAME = "coherent-clinical-data-csv"
 OBS_CHUNK_SIZE = 200_000
 
 _ISO_DATE_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})"
-    r"(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?"
-    r"(?:Z|[+-](\d{2}):?(\d{2}))?)?$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})"
+    r"(?:T([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]+)?)?"
+    r"(?:Z|[+-]([0-9]{2}):?([0-9]{2}))?)?$"
 )
-_SLASH_DATE_RE = re.compile(r"^(\d{4})/(\d{2})/(\d{2})$")
-_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+_SLASH_DATE_RE = re.compile(r"^([0-9]{4})/([0-9]{2})/([0-9]{2})$")
+_NUMERIC_RE = re.compile(
+    r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"
+)
 
 # Metformin and known metformin brand / combination product names.
 # Combination drugs containing metformin as a component map to "metformin".
-_METFORMIN_RE = re.compile(
-    r"\b(?:"
+_METFORMIN_TERMS = (
     r"metformin|glucophage|riomet|fortamet|glumetza|"
     r"janumet|glucovance|actoplus|synjardy|invokamet|"
     r"xigduo|kombiglyze|jentadueto|kazano|prandimet"
-    r")\b",
+)
+_METFORMIN_RE = re.compile(rf"\b(?:{_METFORMIN_TERMS})\b", re.IGNORECASE)
+_NEGATED_PREFIX_RE = re.compile(
+    r"(?:^|[\s,;/(\[])(?:non|no|not|without|w/o)[\s-]+$",
     re.IGNORECASE,
 )
+_NEGATED_SUFFIX_RE = re.compile(r"^[\s-]+free\b", re.IGNORECASE)
 
 # Shared simple generic/brand dictionary for common drugs (whole-word matching).
 _COMMON_DRUG_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (_METFORMIN_RE, "metformin"),
     (re.compile(r"\blisinopril\b", re.IGNORECASE), "lisinopril"),
     (re.compile(r"\b(?:atorvastatin|lipitor)\b", re.IGNORECASE), "atorvastatin"),
     (re.compile(r"\bamlodipine\b", re.IGNORECASE), "amlodipine"),
@@ -144,11 +149,24 @@ def _require_columns(df: pd.DataFrame, required: Iterable[str], table: str) -> N
         raise ValueError(f"Missing required column(s) in {table}: {', '.join(missing)}")
 
 
+def _is_metformin_text(text: str) -> bool:
+    """Return True if text mentions metformin (or an alias) without negation."""
+    for match in _METFORMIN_RE.finditer(text):
+        prefix = text[: match.start()]
+        suffix = text[match.end() :]
+        if _NEGATED_PREFIX_RE.search(prefix) or _NEGATED_SUFFIX_RE.search(suffix):
+            continue
+        return True
+    return False
+
+
 def normalize_drug(name: str) -> str:
     """Normalize a medication description to a lowercase generic drug name."""
     cleaned = name.strip()
     if not cleaned:
         return ""
+    if _is_metformin_text(cleaned):
+        return "metformin"
     for pattern, generic in _COMMON_DRUG_PATTERNS:
         if pattern.search(cleaned):
             return generic
@@ -219,8 +237,18 @@ def _load_valid_patients(path: pathlib.Path) -> dict[str, dt.date]:
     if df.empty:
         return {}
 
-    # Precedence: duplicate, missing required field, invalid date, conflicting patient id
+    # Exact deduplication across trimmed columns first.
     df = df.drop_duplicates(keep="first")
+
+    # Quarantine ALL rows for any nonblank ID with 2+ distinct rows, even if a
+    # sibling row has a missing required field or invalid date.
+    nonblank_ids = df.loc[df["ID"] != "", "ID"]
+    id_counts = nonblank_ids.value_counts()
+    conflicting_ids = set(id_counts[id_counts > 1].index)
+    if conflicting_ids:
+        df = df.loc[~df["ID"].isin(conflicting_ids)]
+    if df.empty:
+        return {}
 
     has_required = (df["ID"] != "") & (df["BIRTHDATE"] != "")
     df = df.loc[has_required]
@@ -239,12 +267,6 @@ def _load_valid_patients(path: pathlib.Path) -> dict[str, dt.date]:
     df["_BIRTH"] = birth_dates.loc[valid_mask]
     if df.empty:
         return {}
-
-    # Reject ALL rows for any patient ID appearing more than once after earlier checks.
-    id_counts = df["ID"].value_counts()
-    conflicting_ids = set(id_counts[id_counts > 1].index)
-    if conflicting_ids:
-        df = df.loc[~df["ID"].isin(conflicting_ids)]
 
     return dict(zip(df["ID"], df["_BIRTH"]))
 
@@ -268,14 +290,9 @@ def _load_diabetes_patients(
         return set()
 
     start_dates = _map_dates(df["START"])
-    valid_mask = start_dates.notna()
-
-    if "STOP" in df.columns:
-        stop_raw = df["STOP"]
-        stop_parsed = _map_dates(stop_raw)
-        valid_mask &= (stop_raw == "") | stop_parsed.notna()
-
-    valid_mask &= df["PATIENT"].isin(accepted_patients)
+    # Optional STOP dates that are invalid are cleared to NULL rather than
+    # dropping rows with a valid START date.
+    valid_mask = start_dates.notna() & df["PATIENT"].isin(accepted_patients)
     return set(df.loc[valid_mask, "PATIENT"])
 
 
@@ -310,31 +327,28 @@ def _load_first_metformin_dates(
     if df.empty:
         return {}
 
-    if not has_desc_col:
-        return {}
+    code_series = df["CODE"] if has_code_col else pd.Series("", index=df.index)
+    desc_series = df["DESCRIPTION"] if has_desc_col else pd.Series("", index=df.index)
 
-    # Normalize unique descriptions and keep only rows mapping to "metformin".
-    desc_vals = df["DESCRIPTION"]
-    unique_descs = desc_vals.unique()
+    # Use description when nonblank; fall back to RxNorm CODE 860975 only when
+    # description is blank.
+    unique_descs = desc_series.unique()
     metformin_descs = {
         d for d in unique_descs if d != "" and normalize_drug(d) == "metformin"
     }
-    if not metformin_descs:
-        return {}
-
-    df = df.loc[desc_vals.isin(metformin_descs)]
+    is_metformin = (
+        (desc_series != "") & desc_series.isin(metformin_descs)
+    ) | (
+        (desc_series == "") & (code_series == METFORMIN_CODE)
+    )
+    df = df.loc[is_metformin]
     if df.empty:
         return {}
 
     start_dates = _map_dates(df["START"])
-    valid_mask = start_dates.notna()
-
-    if "STOP" in df.columns:
-        stop_raw = df["STOP"]
-        stop_parsed = _map_dates(stop_raw)
-        valid_mask &= (stop_raw == "") | stop_parsed.notna()
-
-    valid_mask &= df["PATIENT"].isin(accepted_patients)
+    # Optional STOP dates that are invalid are cleared to NULL rather than
+    # dropping rows with a valid START date (preserving earliest START).
+    valid_mask = start_dates.notna() & df["PATIENT"].isin(accepted_patients)
     if not valid_mask.any():
         return {}
 
@@ -348,17 +362,17 @@ def _load_first_metformin_dates(
     return result
 
 
-def _count_matching_hba1c(
+def _matching_hba1c_patients(
     path: pathlib.Path,
     eligible_first_dates: dict[str, dt.date],
-) -> int:
-    """Stream observations.csv and count distinct eligible patients with HbA1c > 5.7%
-    on a strictly later calendar day than their first metformin date.
+) -> set[str]:
+    """Stream observations.csv and return original IDs of eligible patients with
+    HbA1c > 5.7% on a strictly later calendar day than their first metformin date.
     """
     if not path.is_file():
         raise FileNotFoundError(f"Required input file not found: {path.name}")
     if not eligible_first_dates:
-        return 0
+        return set()
 
     matched_patients: set[str] = set()
     reader = pd.read_csv(
@@ -426,13 +440,14 @@ def _count_matching_hba1c(
             empty_df, ("DATE", "PATIENT", "CODE", "VALUE"), "observations.csv"
         )
 
-    return len(matched_patients)
+    return matched_patients
 
 
-def count_from_raw(data_dir: str | pathlib.Path) -> int:
-    """Independently compute the research question count from raw Synthea CSV files.
+def cohort_from_raw(data_dir: str | pathlib.Path) -> set[str]:
+    """Independently compute the set of original patient IDs qualifying for the
+    research question from raw Synthea CSV files.
 
-    Counts distinct accepted patients who:
+    Qualifying patients:
       1. Were aged 18 or older (completed years) at their earliest valid metformin START.
       2. Have Diabetes SNOMED 44054006 at any date.
       3. Have at least one valid HbA1c (LOINC 4548-4) strictly above 5.7% (unrounded)
@@ -451,16 +466,16 @@ def count_from_raw(data_dir: str | pathlib.Path) -> int:
 
     valid_patients = _load_valid_patients(patients_path)
     if not valid_patients:
-        return 0
+        return set()
     accepted_ids = set(valid_patients.keys())
 
     diabetes_ids = _load_diabetes_patients(conditions_path, accepted_ids)
     if not diabetes_ids:
-        return 0
+        return set()
 
     first_metformin = _load_first_metformin_dates(medications_path, diabetes_ids)
     if not first_metformin:
-        return 0
+        return set()
 
     eligible_first_dates = {
         pid: start_date
@@ -468,6 +483,11 @@ def count_from_raw(data_dir: str | pathlib.Path) -> int:
         if _completed_age_years(valid_patients[pid], start_date) >= MIN_AGE
     }
     if not eligible_first_dates:
-        return 0
+        return set()
 
-    return _count_matching_hba1c(observations_path, eligible_first_dates)
+    return _matching_hba1c_patients(observations_path, eligible_first_dates)
+
+
+def count_from_raw(data_dir: str | pathlib.Path) -> int:
+    """Independently compute the research question count from raw Synthea CSV files."""
+    return len(cohort_from_raw(data_dir))

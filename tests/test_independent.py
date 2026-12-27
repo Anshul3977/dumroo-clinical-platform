@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from clinical import api as api_module
 from clinical.crosscheck import (
+    cohort_from_raw,
     convert_hba1c_to_percent,
     count_from_raw,
     normalize_drug,
@@ -219,15 +220,14 @@ def _build_rich_fixture(data_dir: pathlib.Path) -> int:
         }
     )
 
-    # p13: invalid-date row + valid row with same ID -> precedence drops invalid date first, keeping p13!
+    # --- Excluded / Break-it cases (NONE COUNT) ---
+
+    # p13: invalid-date row + valid row with same ID -> quarantined (Rule 1)!
     patients.append(_patient("p13", "2023-02-29"))
     patients.append(_patient("p13", "1984-05-05"))
     conditions.append(_cond("p13", "2020-01-01"))
     meds.append(_med("p13", "2020-01-01", desc="metformin"))
     obs.append(_obs("p13", "2020-01-02", "6.0", "%"))
-    expected += 1
-
-    # --- Excluded / Break-it cases (NONE COUNT) ---
 
     # x01: Age 17 on first metformin, later prescription at age 20 -> EXCLUDED
     patients.append(_patient("x01", "2000-06-15"))
@@ -299,10 +299,18 @@ def _build_rich_fixture(data_dir: pathlib.Path) -> int:
     meds.append(_med("x11a", "2020-01-01", desc="metformin"))
     obs.append(_obs("x11a", "2020-01-02", "6.5", "%"))
 
+    # x11b: valid START with invalid optional STOP -> retained (STOP cleared to NULL) under Rule 5!
     patients.append(_patient("x11b", "1980-01-01"))
     conditions.append(_cond("x11b", "2020-01-01"))
     meds.append(_med("x11b", "2020-01-01", desc="metformin", stop="2023-04-31"))
     obs.append(_obs("x11b", "2020-01-02", "6.5", "%"))
+    expected += 1
+
+    # x11d: invalid REQUIRED START date -> EXCLUDED
+    patients.append(_patient("x11d", "1980-01-01"))
+    conditions.append(_cond("x11d", "2020-01-01"))
+    meds.append(_med("x11d", "2023-04-31", desc="metformin"))
+    obs.append(_obs("x11d", "2020-01-02", "6.5", "%"))
 
     patients.append(_patient("x11c", "1980-01-01"))
     conditions.append(_cond("x11c", "03/04/2020"))
@@ -463,6 +471,8 @@ def test_parse_calendar_date_rules() -> None:
         "2023-13-01",
         "2023-04-31",
         "03/04/2020",
+        "２０１７-01-01",
+        "２０１７/01/01",
         "2020-05-01T25:00:00Z",
         "2020-05-01T12:60:00Z",
         "2020-05-01T12:00:60Z",
@@ -486,7 +496,19 @@ def test_normalize_drug_variants() -> None:
     ]:
         assert normalize_drug(raw) == "metformin", f"Failed on {raw!r}"
 
-    assert normalize_drug("metforminoid") != "metformin"
+    for negated in [
+        "metforminoid",
+        "non-metformin placebo",
+        "non metformin therapy",
+        "no metformin",
+        "without metformin",
+        "not metformin",
+        "w/o metformin",
+        "metformin-free",
+        "Placebo (non-metformin)",
+    ]:
+        assert normalize_drug(negated) != "metformin", f"Should exclude {negated!r}"
+
     assert normalize_drug("Lipitor 20 MG Oral Tablet") == "atorvastatin"
     assert normalize_drug("Lantus 100 UNT/ML") == "insulin glargine"
     assert normalize_drug("CustomDrug 10 MG Oral Tablet") == "customdrug"
@@ -497,14 +519,18 @@ def test_convert_hba1c_to_percent() -> None:
     assert convert_hba1c_to_percent("5.8", " PERCENT ") == pytest.approx(5.8)
     assert convert_hba1c_to_percent("38.79", "mmol/mol") < 5.7
     assert convert_hba1c_to_percent("38.80", "mmol/mol") > 5.7
+    assert convert_hba1c_to_percent("6.", "%") == pytest.approx(6.0)
+    assert convert_hba1c_to_percent("6e0", "%") == pytest.approx(6.0)
 
     for val, unit in [
         ("6.0", "mg/dL"),
         ("6.0", "mmol/L"),
         ("6.0", ""),
+        ("6.0", "null"),
         ("NaN", "%"),
         ("inf", "%"),
         ("-inf", "%"),
+        ("1e309", "%"),
         ("0", "%"),
         ("-5.5", "%"),
         ("1_0", "%"),
@@ -520,8 +546,103 @@ def test_convert_hba1c_to_percent() -> None:
 def test_crosscheck_rich_fixture(tmp_path: pathlib.Path) -> None:
     data_dir = tmp_path / "raw"
     expected = _build_rich_fixture(data_dir)
-    assert expected == 13
+    expected_ids = {f"p{i:02d}" for i in range(1, 13)} | {"x11b"}
+    assert expected == len(expected_ids) == 13
+    cohort = cohort_from_raw(data_dir)
+    assert cohort == expected_ids
     assert count_from_raw(data_dir) == expected
+
+
+def test_crosscheck_contract_regressions(tmp_path: pathlib.Path) -> None:
+    """Verify Rules 1-6: conflicts, Unicode digits/spaces, code 860975 fallback,
+    negated metformin, invalid optional STOP, and exact cohort_from_raw membership.
+    """
+    patients = [
+        # conflict_inv: valid row + invalid-date sibling -> quarantined
+        _patient("conflict_inv", "1980-01-01"),
+        _patient("conflict_inv", "2023-02-29"),
+        # conflict_miss: valid row + missing BIRTHDATE sibling -> quarantined
+        _patient("conflict_miss", "1980-01-01"),
+        _patient("conflict_miss", ""),
+        # unicode_cancel: adult metformin + full-width underage date -> full-width rejected, KEPT!
+        _patient("unicode_cancel", "2000-01-01"),
+        # nbsp_id: NBSP-padded ID matches trimmed clinical rows -> KEPT!
+        _patient("\u00a0nbsp_id\u00a0", "1980-01-01"),
+        # code_blank_under18: blank desc + CODE 860975 at age 17 -> EXCLUDED!
+        _patient("code_blank_under18", "2000-01-01"),
+        # code_mismatch_under18: nonblank non-metformin desc + CODE 860975 at age 17 -> KEPT (uses desc)!
+        _patient("code_mismatch_under18", "2000-01-01"),
+        # negated_under18: negated metformin at age 17 + valid adult metformin -> KEPT!
+        _patient("negated_under18", "2000-01-01"),
+        # bad_stop_med_under18: valid START at age 17 + invalid STOP -> preserved, EXCLUDED!
+        _patient("bad_stop_med_under18", "2000-01-01"),
+        # bad_stop_cond_adult: diabetes with invalid optional STOP -> retained, KEPT!
+        _patient("bad_stop_cond_adult", "1980-01-01"),
+        # numeric_underscore: only HbA1c is 5_0 -> rejected, EXCLUDED!
+        _patient("numeric_underscore", "1980-01-01"),
+    ]
+    conditions = [
+        _cond("conflict_inv", "2020-01-01"),
+        _cond("conflict_miss", "2020-01-01"),
+        _cond("unicode_cancel", "2020-01-01"),
+        _cond("nbsp_id", "2020-01-01"),
+        _cond("code_blank_under18", "2020-01-01"),
+        _cond("code_mismatch_under18", "2020-01-01"),
+        _cond("negated_under18", "2020-01-01"),
+        _cond("bad_stop_med_under18", "2020-01-01"),
+        _cond("bad_stop_cond_adult", "2020-01-01", stop="2023-02-29"),
+        _cond("numeric_underscore", "2020-01-01"),
+    ]
+    meds = [
+        _med("conflict_inv", "2020-01-01", desc="metformin"),
+        _med("conflict_miss", "2020-01-01", desc="metformin"),
+        _med("unicode_cancel", "２０１７-01-01", desc="metformin"),
+        _med("unicode_cancel", "2020-01-01", desc="metformin"),
+        _med("nbsp_id", "2020-01-01", desc="metformin"),
+        # Blank description with metformin RxNorm code 860975 at age 17
+        _med("code_blank_under18", "2017-01-01", desc="", code="860975"),
+        _med("code_blank_under18", "2020-01-01", desc="metformin", code="860975"),
+        # Nonblank non-metformin description with code 860975 at age 17 (description wins!)
+        _med("code_mismatch_under18", "2017-01-01", desc="lisinopril 10 MG", code="860975"),
+        _med("code_mismatch_under18", "2020-01-01", desc="metformin", code="860975"),
+        # Negated metformin descriptions at age 17
+        _med("negated_under18", "2017-01-01", desc="non-metformin placebo", code="999999"),
+        _med("negated_under18", "2017-02-01", desc="no metformin", code="999999"),
+        _med("negated_under18", "2017-03-01", desc="without metformin", code="999999"),
+        _med("negated_under18", "2020-01-01", desc="metformin", code="860975"),
+        # Valid START at age 17 with invalid optional STOP
+        _med("bad_stop_med_under18", "2017-01-01", desc="metformin", stop="2023-02-29"),
+        _med("bad_stop_med_under18", "2020-01-01", desc="metformin"),
+        _med("bad_stop_cond_adult", "2020-01-01", desc="metformin"),
+        _med("numeric_underscore", "2020-01-01", desc="metformin"),
+    ]
+    obs = [
+        _obs("conflict_inv", "2020-01-02", "6.5", "%"),
+        _obs("conflict_miss", "2020-01-02", "6.5", "%"),
+        _obs("unicode_cancel", "2020-01-02", "6.5", "%"),
+        _obs("nbsp_id", "2020-01-02", "6.5", "%"),
+        _obs("code_blank_under18", "2020-01-02", "6.5", "%"),
+        _obs("code_mismatch_under18", "2020-01-02", "6.5", "%"),
+        _obs("negated_under18", "2020-01-02", "6.5", "%"),
+        _obs("bad_stop_med_under18", "2020-01-02", "6.5", "%"),
+        _obs("bad_stop_cond_adult", "2020-01-02", "6.5", "%"),
+        _obs("numeric_underscore", "2020-01-02", "5_0", "%"),
+    ]
+    data_dir = tmp_path / "regressions"
+    _write_csv(data_dir / "patients.csv", PATIENT_HEADERS, patients)
+    _write_csv(data_dir / "conditions.csv", CONDITION_HEADERS, conditions)
+    _write_csv(data_dir / "medications.csv", MED_HEADERS, meds)
+    _write_csv(data_dir / "observations.csv", OBS_HEADERS, obs)
+
+    expected_ids = {
+        "unicode_cancel",
+        "nbsp_id",
+        "code_mismatch_under18",
+        "negated_under18",
+        "bad_stop_cond_adult",
+    }
+    assert cohort_from_raw(data_dir) == expected_ids
+    assert count_from_raw(data_dir) == len(expected_ids)
 
 
 def test_crosscheck_subfolder_case_insensitive_old_synthea(tmp_path: pathlib.Path) -> None:
@@ -626,6 +747,20 @@ def test_api_health_research_and_counts(tmp_path: pathlib.Path) -> None:
     assert client.get("/counts", params={"lab": "4548-4", "op": "lte", "value": "6.5"}).json() == {"count": 10}
     assert client.get("/counts", params={"lab": "4548-4", "op": "eq", "value": "5.5"}).status_code == 403
 
+    # Verify eq operator matches 10 equal values (200) and suppresses 1 unequal control (403)
+    with duckdb.connect(str(db_path), read_only=False) as con_eq:
+        for i in range(10):
+            con_eq.execute(
+                "INSERT INTO observations VALUES (?, ?, DATE '2021-01-01', '77777-1', '12.5', 'U/L')",
+                [f"pseudo_{i:032x}", f"enc_eq_{i}"],
+            )
+        con_eq.execute(
+            "INSERT INTO observations VALUES (?, 'enc_eq_ctrl', DATE '2021-01-01', '77777-1', '13.5', 'U/L')",
+            [f"pseudo_{10:032x}"],
+        )
+    assert client.get("/counts", params={"lab": "77777-1", "op": "eq", "value": "12.5"}).json() == {"count": 10}
+    assert client.get("/counts", params={"lab": "77777-1", "op": "eq", "value": "13.5"}).status_code == 403
+
     # Verify read-only per-request connection leaves no lock behind
     con_rw = duckdb.connect(str(db_path), read_only=False)
     try:
@@ -717,6 +852,142 @@ def test_api_research_suppressed_and_missing_db_and_lazy_app(
     assert lazy_client.get("/research").json() == {"count": 12}
 
 
+def test_api_drug_exact_match_and_aliases(tmp_path: pathlib.Path) -> None:
+    """API matches exact stored drug name first (case-insensitive, whitespace-collapsed),
+    preserving combination drugs, and falls back to clinical.pipeline.generic for aliases.
+    """
+    db_path = tmp_path / "drugs.duckdb"
+    _build_clean_duckdb(db_path, total_patients=0)
+    with duckdb.connect(str(db_path), read_only=False) as con:
+        for i in range(15):
+            pid = f"d_{i:032x}"
+            con.execute(
+                "INSERT INTO patients VALUES (?, DATE '1980-01-01', NULL, 'F', ?, ?)",
+                [pid, f"n_{i}", f"a_{i}"],
+            )
+            con.execute(
+                "INSERT INTO medications VALUES (?, 'e1', DATE '2021-01-01', NULL, '1', 'acetaminophen', 41)",
+                [pid],
+            )
+            if i < 11:
+                con.execute(
+                    "INSERT INTO medications VALUES (?, 'e2', DATE '2021-01-01', NULL, '2', 'acetaminophen / oxycodone', 41)",
+                    [pid],
+                )
+            if i < 12:
+                con.execute(
+                    "INSERT INTO medications VALUES (?, 'e3', DATE '2021-01-01', NULL, '3', 'donepezil / memantine', 41)",
+                    [pid],
+                )
+                con.execute(
+                    "INSERT INTO medications VALUES (?, 'e4', DATE '2021-01-01', NULL, '4', 'lisinopril', 41)",
+                    [pid],
+                )
+                con.execute(
+                    "INSERT INTO medications VALUES (?, 'e5', DATE '2021-01-01', NULL, '5', 'levothyroxine', 41)",
+                    [pid],
+                )
+            if i < 10:
+                con.execute(
+                    "INSERT INTO medications VALUES (?, 'e6', DATE '2021-01-01', NULL, '6', 'losartan potassium', 41)",
+                    [pid],
+                )
+                con.execute(
+                    "INSERT INTO medications VALUES (?, 'e7', DATE '2021-01-01', NULL, '7', 'metformin', 41)",
+                    [pid],
+                )
+
+    client = TestClient(api_module.create_app(db_path))
+    # Exact match must NOT collapse combinations to the first ingredient.
+    assert client.get("/counts", params={"drug": "acetaminophen"}).json() == {"count": 15}
+    assert client.get("/counts", params={"drug": "acetaminophen / oxycodone"}).json() == {"count": 11}
+    assert client.get("/counts", params={"drug": "  Acetaminophen   /   Oxycodone "}).json() == {"count": 11}
+    assert client.get("/counts", params={"drug": "DONEPEZIL / MEMANTINE"}).json() == {"count": 12}
+    # Stored salt form still matches exactly when present verbatim in DB.
+    assert client.get("/counts", params={"drug": "losartan potassium"}).json() == {"count": 10}
+    # Brand aliases fall back to clinical.pipeline.generic.
+    assert client.get("/counts", params={"drug": "Glucophage"}).json() == {"count": 10}
+    assert client.get("/counts", params={"drug": "Glucophage XR"}).json() == {"count": 10}
+    assert client.get("/counts", params={"drug": "Zestril"}).json() == {"count": 12}
+    assert client.get("/counts", params={"drug": "Synthroid"}).json() == {"count": 12}
+
+
+def test_api_lab_unit_guards_and_numeric_regex(tmp_path: pathlib.Path) -> None:
+    """API refuses threshold queries with HTTP 409 on mixed or noncanonical units,
+    treats literal 'null' as missing, and rejects underscore numerics like '5_0'.
+    """
+    db_path = tmp_path / "units.duckdb"
+    _build_clean_duckdb(db_path, total_patients=0)
+    with duckdb.connect(str(db_path), read_only=False) as con:
+        for i in range(10):
+            pid = f"u_{i:032x}"
+            con.execute(
+                "INSERT INTO patients VALUES (?, DATE '1980-01-01', NULL, 'M', ?, ?)",
+                [pid, f"n_{i}", f"a_{i}"],
+            )
+            # 29463-7 (weight): 9 kg + 1 g -> mixed units -> 409 on threshold
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e1', DATE '2021-01-01', '29463-7', ?, ?)",
+                [pid, "90" if i < 9 else "60000", "kg" if i < 9 else "g"],
+            )
+            # 2339-0 (glucose): all mmol/L (noncanonical for known code) -> 409
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e2', DATE '2021-01-01', '2339-0', '5.5', 'mmol/L')",
+                [pid],
+            )
+            # 8310-5 (temperature): all NULL unit (missing for known code) -> 409
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e3', DATE '2021-01-01', '8310-5', '37.0', NULL)",
+                [pid],
+            )
+            # Unknown code 99990-1: mix of SQL NULL and literal 'null' -> same (missing), allowed
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e4', DATE '2021-01-01', '99990-1', '10', ?)",
+                [pid, None if i < 5 else "null"],
+            )
+            # Unknown code 99990-2: mix of 'U/L' and literal 'null' -> mixed -> 409
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e5', DATE '2021-01-01', '99990-2', '10', ?)",
+                [pid, "U/L" if i < 9 else "null"],
+            )
+            # Unknown code 99990-3: mix of 'U/L' and 'IU/L' -> mixed -> 409
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e6', DATE '2021-01-01', '99990-3', '10', ?)",
+                [pid, "U/L" if i < 9 else "IU/L"],
+            )
+            # Unknown code 99990-4: 10 rows of '5_0' -> rejected by strict numeric regex
+            con.execute(
+                "INSERT INTO observations VALUES (?, 'e7', DATE '2021-01-01', '99990-4', '5_0', 'U/L')",
+                [pid],
+            )
+        # Presence of 1 valid numeric row keeps count at 1 (<10 -> 403), not 10
+        con.execute(
+            "INSERT INTO observations VALUES (?, 'e8', DATE '2021-01-01', '99990-4', '6.0', 'U/L')",
+            [f"u_{0:032x}"],
+        )
+
+    client = TestClient(api_module.create_app(db_path))
+
+    for lab, val in [
+        ("29463-7", "80"),
+        ("2339-0", "5"),
+        ("8310-5", "36"),
+        ("99990-2", "5"),
+        ("99990-3", "5"),
+    ]:
+        resp = client.get("/counts", params={"lab": lab, "op": "gt", "value": val})
+        assert resp.status_code == 409, f"{lab} returned {resp.status_code}: {resp.text}"
+        assert resp.json() == {"detail": "Incompatible or noncanonical lab units"}
+        assert lab not in resp.text
+
+    # Presence-only query without value still works even with mixed units.
+    assert client.get("/counts", params={"lab": "29463-7"}).json() == {"count": 10}
+    # SQL NULL and literal 'null' do not conflict on an unknown code.
+    assert client.get("/counts", params={"lab": "99990-1", "op": "gt", "value": "5"}).json() == {"count": 10}
+    # Underscore numerics are ignored by the strict numeric regex (count = 1 -> 403).
+    assert client.get("/counts", params={"lab": "99990-4", "op": "gt", "value": "4"}).status_code == 403
+
+
 # -------------------- Report tests --------------------
 
 
@@ -789,6 +1060,57 @@ def test_write_report_top_reasons_and_recommendations(tmp_path: pathlib.Path) ->
     assert "3. `unit_normalized`" not in text
 
 
+def _parse_research_cells(report_text: str) -> dict[str, str]:
+    cells: dict[str, str] = {}
+    for line in report_text.splitlines():
+        if line.startswith("| DuckDB Count |"):
+            cells["duckdb"] = line.split("|")[2].strip()
+        elif line.startswith("| Pandas Cross-Check Count |"):
+            cells["pandas"] = line.split("|")[2].strip()
+    return cells
+
+
+def test_write_report_overlapping_transforms_and_asymmetric_suppression(
+    tmp_path: pathlib.Path,
+) -> None:
+    audit = {
+        "tables": {
+            "patients": {"input": 1, "accepted": 1, "rejected": 0},
+        },
+        "rules": [
+            {"table": "patients", "rule": "whitespace_trimmed", "action": "transformed", "rows": 1},
+            {"table": "patients", "rule": "patient_pseudonymized", "action": "transformed", "rows": 1},
+        ],
+    }
+    out_overlap = tmp_path / "report_overlap"
+    write_report(out_overlap, audit, {"duckdb_count": 12, "pandas_count": 12, "match": True})
+    text = (out_overlap / "data_quality.md").read_text(encoding="utf-8")
+    assert "| Action | Total Rule Applications |" in text
+    assert "| Total Rows Affected |" not in text
+    assert "| transformed | 2 |" in text
+    assert "overlap" in text.lower()
+    assert _parse_research_cells(text) == {"duckdb": "12", "pandas": "12"}
+
+    # Asymmetric small and missing counts must suppress BOTH research cells.
+    for idx, res in enumerate(
+        [
+            {"duckdb_count": 12, "pandas_count": 7, "match": False},
+            {"duckdb_count": 7, "pandas_count": 12, "match": False},
+            {"duckdb_count": None, "pandas_count": 12, "match": False},
+            {"duckdb_count": 12, "pandas_count": None, "match": False},
+        ]
+    ):
+        out_asym = tmp_path / f"report_asym_{idx}"
+        write_report(out_asym, audit, res)
+        asym_text = (out_asym / "data_quality.md").read_text(encoding="utf-8")
+        assert _parse_research_cells(asym_text) == {
+            "duckdb": "suppressed (< 10)",
+            "pandas": "suppressed (< 10)",
+        }
+        assert "| 12 |" not in asym_text
+        assert "| 7 |" not in asym_text
+
+
 # -------------------- Lazy integration test (runs once core pipeline is merged) --------------------
 
 
@@ -813,6 +1135,7 @@ def test_integration_with_core_pipeline_and_date_shift(tmp_path: pathlib.Path) -
     assert research_plain["match"] is True
     assert research_plain["duckdb_count"] == expected
     assert research_plain["pandas_count"] == count_from_raw(data_dir)
+    assert cohort_from_raw(data_dir) == {f"p{i:02d}" for i in range(1, 13)} | {"x11b"}
 
     client = TestClient(api_module.create_app(out_plain / "clinical.duckdb"))
     assert client.get("/research").json() == {"count": expected}

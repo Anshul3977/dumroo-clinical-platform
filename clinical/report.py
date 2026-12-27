@@ -49,6 +49,14 @@ _RULE_RECOMMENDATIONS: dict[str, str] = {
         "Require explicit UCUM units (`%` or `mmol/mol`) for HbA1c (`4548-4`) "
         "exports and remediate blank or unsupported unit strings."
     ),
+    "unsupported_unit": (
+        "Require canonical or supported convertible units for known lab codes "
+        "upstream and remediate blank, literal `null`, or unrecognized unit strings."
+    ),
+    "invalid_stop_cleared": (
+        "Fix invalid optional `STOP` timestamps in the upstream extract; rows "
+        "with valid `START` dates are retained with `STOP` set to `NULL`."
+    ),
 }
 
 
@@ -192,7 +200,7 @@ def _format_rules_section(audit: dict[str, Any]) -> list[str]:
 
     lines.extend(
         [
-            "| Action | Total Rows Affected |",
+            "| Action | Total Rule Applications |",
             "| --- | ---: |",
         ]
     )
@@ -201,6 +209,11 @@ def _format_rules_section(audit: dict[str, Any]) -> list[str]:
 
     lines.extend(
         [
+            "",
+            "> Note: `transformed` rules can overlap on the same accepted row, so "
+            "\"Total Rule Applications\" sums per-rule hits and may exceed total "
+            "input rows. `rejected` and `removed` assign one primary reason per "
+            "excluded row.",
             "",
             "| Table | Rule | Action | Rows Affected |",
             "| --- | --- | --- | ---: |",

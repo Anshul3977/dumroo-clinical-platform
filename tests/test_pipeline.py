@@ -79,7 +79,7 @@ def test_pipeline(data):
 @pytest.mark.parametrize("answer", [1, 2])
 def test_publication(data, monkeypatch, answer):
     monkeypatch.setitem(sys.modules, "clinical.crosscheck",
-                        SimpleNamespace(count_from_raw=lambda path: answer))
+                        SimpleNamespace(cohort_from_raw=lambda path: {"secretPerson" if answer == 1 else "other"}))
     monkeypatch.setitem(sys.modules, "clinical.report",
                         SimpleNamespace(write_report=lambda *args: None))
     out = data / "results"
@@ -166,3 +166,79 @@ def test_categories_blanks_and_units(data):
 ])
 def test_metformin_combination_brands(brand):
     assert generic(f"Oral Tablet [{brand}]") == "metformin"
+
+
+def test_validation_and_audit(data):
+    with (data / "patients.csv").open("a") as stream:
+        stream.write("young,,,,,\nother2,2000-01-01,1999-01-01,,,\n")
+    (data / "medications.csv").write_text("""START,PATIENT,DESCRIPTION,CODE,STOP
+2019-01-01,secretPerson,,860975,invalid
+2020-01-02,secretPerson,Metformin,860975,
+2018-01-01,other,no metformin,860975,2017-01-01
+２０１８-01-01,other,Metformin,860975,
+""")
+    with (data / "observations.csv").open("a") as stream:
+        stream.write("""2020-01-03,other,4548-4,5_9,%,
+2020-01-03,other,2339-0,1e308,mmol/L,
+2020-01-03,other,29463-7,60000,g,
+2020-01-03,other,29463-7,80,,
+2020-01-03,other,123,1,PrivateName,
+2020-01-03,other,10834-0,2.4,g/L,
+2020-01-03,other,2885-2,75,g/dL,
+2020-01-03,\u00a0other\u2003,2885-2,+2.e1,g/dL,
+""")
+    out = data / "checked"
+    audit, count = build(data, out, secrets.token_hex())
+    assert count == 0
+    assert audit["tables"]["medications"]["accepted"] == 3
+    assert audit["tables"]["patients"]["accepted"] == 3
+    rules = {r["rule"]: r["rows"] for r in audit["rules"] if r["rows"]}
+    for rule in ("conversion_overflow", "invalid_stop_cleared", "death_before_birth",
+                 "stop_before_start", "metformin_code_conflict", "suspected_globulin_mislabel",
+                 "suspected_protein_mislabel"):
+        assert rules[rule] == 1
+    assert rules["unsupported_unit"] == 2
+    with duckdb.connect(str(out / "clinical.duckdb"), read_only=True) as db:
+        assert db.execute("select count(*) from medications where drug='metformin' and stop is null").fetchone() == (2,)
+        assert db.execute("select value::double from observations where units in ('kg','g/dL') order by 1").fetchall() == [
+            (2.4,), (7.5,), (20.0,), (60.0,)]
+        assert not db.execute("select * from information_schema.columns where column_name<>lower(column_name)").fetchall()
+
+
+def test_output_under_symlinked_parent(data):
+    parent = data / "parent"
+    parent.mkdir()
+    link = data / "link"
+    link.symlink_to(parent)
+    run(data, link / "out", secrets.token_hex())
+    assert (parent / "out" / "clinical.duckdb").is_file()
+
+
+def test_invalid_inputs(data):
+    out = data / "link"
+    out.symlink_to(data)
+    with pytest.raises(ValueError, match="symbolic"):
+        run(data, out, secrets.token_hex())
+    with pytest.raises(ValueError, match="salt"):
+        run(data, data / "unused", " \t")
+    (data / "patients.csv").write_text("Id\nprivate\n")
+    with pytest.raises(ValueError, match="required columns"):
+        build(data, data / "bad", secrets.token_hex())
+
+
+def test_shift_range(data):
+    (data / "patients.csv").write_text("Id,BIRTHDATE,DEATHDATE\np,0001-01-01,9999-12-31\n")
+    with pytest.raises(ValueError, match="Shifted date"):
+        build(data, data / "boundary", secrets.token_hex(), True)
+
+
+def test_drug_round_trip():
+    for phrase in ("no metformin", "without metformin", "non-metformin"):
+        assert generic(phrase) != "metformin"
+    for raw, expected in [
+        ("Losartan Potassium", "losartan"),
+        ("Levothyroxine Sodium", "levothyroxine"),
+        ("Acetaminophen/Hydrocodone", "acetaminophen / hydrocodone"),
+        ("Albuterol 2 MG/ML", "albuterol"),
+    ]:
+        assert generic(raw) == generic(expected) == expected

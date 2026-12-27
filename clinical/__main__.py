@@ -2,7 +2,7 @@ import argparse
 import json
 import os
 
-from .pipeline import run
+from .pipeline import PipelineError, run
 
 
 def main():
@@ -23,10 +23,16 @@ def main():
         from .api import create_app
         uvicorn.run(create_app(args.db), host=args.host, port=args.port, access_log=False)
     else:
-        if not args.salt:
+        if not args.salt or not args.salt.strip():
             parser.error("Provide CLINICAL_SALT or --salt")
         try:
             print(json.dumps(run(args.data, args.out, args.salt, args.shift_dates)))
+        except PipelineError as error:
+            parser.exit(1, f"{error}\n")
+        except ImportError:
+            parser.exit(1, "Check installed dependencies and cross-check and report modules.\n")
+        except PermissionError:
+            parser.exit(1, "Check input and output permissions.\n")
         except ArithmeticError:
             parser.exit(1, "Research cross-check failed. No output published.\n")
         except Exception:

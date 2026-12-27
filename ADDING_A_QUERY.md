@@ -18,10 +18,20 @@ All clean tables use lowercase column names. Dates are DuckDB `DATE` values
 | `audit` | `"table"`, `rule`, `action`, `"rows"` |
 
 Key conventions from `clinical/pipeline.py`:
-- `medications.drug` is normalized to a lowercase generic name using `DRUGS` and `generic(description)` (e.g., `metformin`).
+- `medications.drug` is normalized to a lowercase generic name using `DRUGS` and `generic(description)` (e.g., `metformin`). When `DESCRIPTION` is blank and RxNorm `CODE` is `860975`, the row maps to `metformin` (nonblank descriptions take precedence, and negated forms such as `"non-metformin"`, `"no metformin"`, and `"without metformin"` are excluded). Common salts (`losartan potassium` -> `losartan`, `levothyroxine sodium` -> `levothyroxine`) are stripped and unspaced slashes between ingredients normalize to `" / "`.
 - `medications.age_at_start` is an `INTEGER` giving completed years of age **before** any date shifting (with Feb 29 birthdays advancing on March 1 in non-leap years).
-- `observations.value` is stored as `VARCHAR` holding normalized numeric text; cast with `TRY_CAST(value AS DOUBLE)` and verify `isfinite(...)`.
-- Recognized unit conversions in `pipeline.py`: HbA1c (`4548-4`) `mmol/mol` -> `%`, glucose (`2339-0`, `2345-7`, `1558-6`) `mmol/L` -> `mg/dL`, body weight (`29463-7`) `lb`/`lbs`/`[lb_av]` -> `kg`, and temperature (`8310-5`) `F`/`°F`/`[degF]` -> `C`. Other non-HbA1c units pass through unchanged, so check `units` before comparing unfamiliar lab codes.
+- Invalid optional `STOP` dates on conditions and medications with a valid `START` retain the row with `STOP = NULL` (counted under `invalid_stop_cleared`), preserving the earliest `START`.
+- `observations.value` is stored as `VARCHAR` holding **either** normalized numeric text (matching `^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$` and finite after unit conversion) **or** an exact, case-sensitive allowlisted categorical label from `CATEGORIES` stored with `NULL` units (e.g., `72166-2` -> `'Never smoker'`).
+- Recognized unit conversions and canonical units in `pipeline.py`:
+  - HbA1c (`4548-4`): `%` / `percent` / `mmol/mol` -> `%` (`mmol/mol / 10.929 + 2.15`, unrounded)
+  - Glucose (`2339-0`, `2345-7`, `1558-6`): `mmol/L` / `mg/dL` -> `mg/dL` (`* 18.0182`)
+  - Body weight (`29463-7`): `lb` / `lbs` / `[lb_av]` / `g` (if supported) / `kg` -> `kg`
+  - Body temperature (`8310-5`): `F` / `°F` / `[degF]` / `C` / `°C` / `Cel` -> `C`
+  - eGFR (`33914-3`): `mL/min` / `mL/min/{1.73_m2}` -> `mL/min/{1.73_m2}` (value preserved per source description)
+  - Liver enzymes (`1742-6`, `6768-6`, `1920-8`): `[iU]/L` / `U/L` -> `U/L`
+  - Globulin (`10834-0`): `g/L` / `g/dL` -> `g/dL` (heuristic: for `g/L` with `0 < value < 10`, retain the value and relabel `g/dL` as a suspected mislabeled source unit; otherwise divide by 10; suspected corrections are audited separately)
+  - Total protein (`2885-2`): `g/dL` -> `g/dL` (heuristic: for values `> 20`, divide by 10 as suspected `g/L` mislabeled `g/dL`; audited separately)
+  - Known lab codes above reject unsupported or missing units (including literal `"null"`) as `unsupported_unit` (HbA1c retains `invalid_hba1c_unit` / `invalid_hba1c_value`). Other unfamiliar lab codes pass through unit text constrained to avoid carrying free-text identifiers; always inspect `units` before comparing unfamiliar codes in custom SQL.
 - Condition descriptions come from a fixed dictionary (`44054006` -> `'Diabetes'`, else `NULL`).
 
 ## Option 1: Use the Existing `/counts` Endpoint (No Code Changes)
@@ -39,7 +49,7 @@ Query single-filter or ANDed patient-level counts by diagnosis, drug, or lab thr
 # Patients with Diabetes (SNOMED 44054006)
 curl "http://127.0.0.1:8000/counts?condition=44054006"
 
-# Patients prescribed metformin (brands/variants normalized with normalize_drug)
+# Patients prescribed metformin (exact stored match first, else pipeline generic())
 curl "http://127.0.0.1:8000/counts?drug=metformin"
 
 # Patients with Diabetes AND metformin AND HbA1c > 5.7%
@@ -48,12 +58,12 @@ curl "http://127.0.0.1:8000/counts?condition=44054006&drug=metformin&lab=4548-4&
 
 Supported query parameters:
 - `condition` — SNOMED code
-- `drug` — drug name (normalized via `clinical.crosscheck.normalize_drug`)
+- `drug` — drug name (matches an exact stored `medications.drug` value case-insensitively after trimming and collapsing whitespace; otherwise canonicalized via `clinical.pipeline.generic`, so brand aliases like `Glucophage` and `Zestril` work)
 - `lab` — LOINC code
 - `op` — one of `gt`, `gte`, `lt`, `lte`, `eq` (default `gt`; requires `lab` and `value`)
 - `value` — finite floating-point number (requires `lab`)
 
-Responses return `{"count": N}` when `N >= 10`, HTTP `403` (`"Count suppressed: fewer than 10 patients"`) when `N < 10`, and a generic HTTP `422` (never echoing inputs) for unknown parameters, duplicate keys, or invalid combinations.
+Responses return `{"count": N}` when `N >= 10`, HTTP `403` (`"Count suppressed: fewer than 10 patients"`) when `N < 10`, HTTP `409` (`"Incompatible or noncanonical lab units"`) for threshold queries whose numeric observations mix multiple distinct units (treating literal `"null"` as missing) or use a noncanonical unit for a known lab code, and a generic HTTP `422` (never echoing inputs) for unknown parameters, duplicate keys, or invalid combinations. Callers cannot select or inspect `units` through `/counts`; the HTTP `409` guard prevents silent cross-scale mixing.
 
 ## Option 2: Add a Temporal or Multi-Step Research Query
 
@@ -109,7 +119,7 @@ This stays invariant under `--shift-dates` because `age_at_start` is computed be
 
 ### 2. Add an Independent Pandas Cross-Check in `clinical/crosscheck.py`
 
-Re-implement the question directly from the raw CSVs using the existing helpers (`resolve_data_dir`, `_load_valid_patients`, `_map_dates`, `normalize_drug`, `_completed_age_years`) without importing `clinical.pipeline` or `clinical.query_sql`. Compare the DuckDB and pandas counts before publishing any result.
+Re-implement the question directly from the raw CSVs using the existing helpers (`resolve_data_dir`, `_load_valid_patients`, `_map_dates`, `normalize_drug`, `_completed_age_years`) without importing `clinical.pipeline` or `clinical.query_sql`. Return the qualifying original patient ID set (matching the `cohort_from_raw(data_dir) -> set[str]` pattern used with `count_from_raw`) so the pipeline can compare HMAC pseudonym sets in memory before publishing.
 
 ### 3. Expose a Route in `clinical/api.py` (Optional)
 
@@ -129,6 +139,7 @@ Add boundary, suppression, error-handling, and date-shift invariance tests to `t
 - [ ] Returns aggregate distinct patient counts only — never rows or identifiers.
 - [ ] Enforces `count < 10` suppression (HTTP 403 in API; `null` + `suppressed: true` in `research.json`).
 - [ ] Uses parameterized SQL and allowlisted operators/columns.
-- [ ] Checks lab `units` explicitly for any non-HbA1c observation code.
+- [ ] Checks lab `units` explicitly in custom SQL queries (for `/counts` threshold queries, the API returns HTTP `409` on mixed or noncanonical units, though callers cannot pass a unit filter).
+- [ ] Accounts for categorical rows (`units IS NULL`) when querying `observations`.
 - [ ] Uses `age_at_start` for age eligibility and unrounded values for thresholds.
 - [ ] Independently verified against pandas on synthetic edge cases.

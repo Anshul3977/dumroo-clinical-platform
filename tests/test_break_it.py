@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import secrets
 import subprocess
 import sys
@@ -326,7 +327,7 @@ def test_impossible_date_2023_02_29_rejected_end_to_end(tmp_path: pathlib.Path) 
             }
         )
 
-    # Also test invalid optional STOP dates on valid patients.
+    # Also test invalid optional STOP dates on valid patients (retained with STOP = NULL).
     conditions.append(
         {"START": "2020-02-01", "STOP": "2023-02-29", "PATIENT": "d-p01", "CODE": "44054006"}
     )
@@ -355,11 +356,23 @@ def test_impossible_date_2023_02_29_rejected_end_to_end(tmp_path: pathlib.Path) 
     }
     assert invalid_by_table == {
         "patients": 2,
-        "conditions": 2,
-        "medications": 2,
+        "conditions": 1,
+        "medications": 1,
         "observations": 1,
     }
+    cleared_by_table = {
+        r["table"]: r["rows"] for r in audit["rules"] if r["rule"] == "invalid_stop_cleared"
+    }
+    assert cleared_by_table == {"conditions": 1, "medications": 1}
     assert "2023-02-29" not in (out_dir / "rejected.csv").read_text(encoding="utf-8")
+
+    with duckdb.connect(str(out_dir / "clinical.duckdb"), read_only=True) as con:
+        assert con.execute(
+            "SELECT stop FROM conditions WHERE start = DATE '2020-02-01'"
+        ).fetchall() == [(None,)]
+        assert con.execute(
+            "SELECT stop FROM medications WHERE drug = 'lisinopril'"
+        ).fetchall() == [(None,)]
 
     client = TestClient(create_app(out_dir / "clinical.duckdb"))
     assert client.get("/research").json() == {"count": 10}
@@ -429,6 +442,14 @@ def test_single_patient_query_refused_by_api(tmp_path: pathlib.Path) -> None:
     proc = _run_cli(data_dir, out_dir, secrets.token_hex(32))
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
 
+    # Independently confirm each intended singleton matches exactly 1 patient and absent matches 0.
+    with duckdb.connect(str(out_dir / "clinical.duckdb"), read_only=True) as con:
+        assert con.execute("SELECT COUNT(DISTINCT patient_id) FROM conditions WHERE code = '99999901'").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(DISTINCT patient_id) FROM medications WHERE LOWER(drug) = 'rareagent'").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(DISTINCT patient_id) FROM observations WHERE code = '99999-1' AND TRY_CAST(value AS DOUBLE) = 42").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(DISTINCT patient_id) FROM observations WHERE code = '4548-4' AND TRY_CAST(value AS DOUBLE) > 12.0").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(DISTINCT patient_id) FROM conditions WHERE code = '00000000'").fetchone()[0] == 0
+
     client = TestClient(create_app(out_dir / "clinical.duckdb"))
     assert client.get("/research").status_code == 200
     assert client.get("/research").json() == {"count": 12}
@@ -458,6 +479,7 @@ def test_single_patient_query_refused_by_api(tmp_path: pathlib.Path) -> None:
 def test_comprehensive_privacy_no_identifier_or_salt_leak(tmp_path: pathlib.Path) -> None:
     salt = secrets.token_hex(32)
     secrets_to_check: list[str] = [salt, salt.upper(), salt.lower()]
+    zipcodes_to_check: list[str] = []
 
     patients: list[dict[str, str]] = []
     conditions: list[dict[str, str]] = []
@@ -485,6 +507,7 @@ def test_comprehensive_privacy_no_identifier_or_salt_leak(tmp_path: pathlib.Path
         payer = f"PAYER{tag}"
         cond_desc = f"CONDDESC{tag}"
 
+        zipcodes_to_check.append(zipcode)
         secrets_to_check.extend(
             [
                 pid,
@@ -498,7 +521,6 @@ def test_comprehensive_privacy_no_identifier_or_salt_leak(tmp_path: pathlib.Path
                 passport,
                 addr,
                 city,
-                zipcode,
                 birthplace,
                 enc_c,
                 enc_m,
@@ -611,18 +633,55 @@ def test_comprehensive_privacy_no_identifier_or_salt_leak(tmp_path: pathlib.Path
     assert expected_files.issubset(actual_files)
     assert not any(name.endswith((".wal", ".tmp")) for name in actual_files)
 
-    # Scan CLI stdout/stderr for every original identifier and the salt.
+    # Scan CLI stdout/stderr for every original identifier, ZIP code, and the salt.
     for stream_name, raw_bytes in (("stdout", proc.stdout), ("stderr", proc.stderr)):
-        for token in secrets_to_check:
+        for token in (*secrets_to_check, *zipcodes_to_check):
             assert token.encode("utf-8") not in raw_bytes, f"Leaked {token!r} in CLI {stream_name}"
 
     # Scan every output file (including binary clinical.duckdb) for every identifier and the salt.
+    # For short 5-digit numeric ZIP codes, mask exact 32-char lowercase hex pseudonyms so random
+    # digest substrings (e.g. '99001' inside an HMAC-SHA256 hex ID) cannot cause false positives.
+    hex_digest_re = re.compile(rb"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
     for out_file in sorted(out_dir.rglob("*")):
         if not out_file.is_file():
             continue
         blob = out_file.read_bytes()
         for token in secrets_to_check:
             assert token.encode("utf-8") not in blob, f"Leaked {token!r} in {out_file.name}"
+        masked = hex_digest_re.sub(b" ", blob)
+        for zipcode in zipcodes_to_check:
+            assert zipcode.encode("utf-8") not in masked, f"Leaked {zipcode!r} in {out_file.name}"
+
+    # Also verify DuckDB catalog schema (exact tables & lowercase columns) and decoded cell values.
+    expected_schema = {
+        "patients": ["patient_id", "birthdate", "deathdate", "gender", "name_pseudonym", "address_pseudonym"],
+        "conditions": ["patient_id", "encounter_id", "start", "stop", "code", "description"],
+        "medications": ["patient_id", "encounter_id", "start", "stop", "code", "drug", "age_at_start"],
+        "observations": ["patient_id", "encounter_id", "date", "code", "value", "units"],
+        "rejected": ["source_table", "row_number", "reason"],
+        "audit": ["table", "rule", "action", "rows"],
+    }
+    hex32_re = re.compile(r"^[0-9a-f]{32}$")
+    with duckdb.connect(str(out_dir / "clinical.duckdb"), read_only=True) as con:
+        actual_tables = {
+            r[0] for r in con.execute("SHOW TABLES").fetchall()
+        }
+        assert actual_tables == set(expected_schema.keys())
+        for table, expected_cols in expected_schema.items():
+            actual_cols = [r[0] for r in con.execute(f'DESCRIBE "{table}"').fetchall()]
+            assert actual_cols == expected_cols, f"Schema mismatch on {table}: {actual_cols}"
+            for row in con.execute(f'SELECT * FROM "{table}"').fetchall():
+                for col_name, val in zip(expected_cols, row, strict=True):
+                    if val is None:
+                        continue
+                    text = str(val)
+                    if col_name in {"patient_id", "encounter_id", "name_pseudonym", "address_pseudonym"}:
+                        assert hex32_re.match(text), f"Non-digest pseudonym in {table}.{col_name}: {text!r}"
+                    else:
+                        for zipcode in zipcodes_to_check:
+                            assert zipcode not in text, f"Leaked ZIP {zipcode!r} in {table}.{col_name}"
+                    for token in secrets_to_check:
+                        assert token not in text, f"Leaked {token!r} in {table}.{col_name}"
 
     research = json.loads((out_dir / "research.json").read_text(encoding="utf-8"))
     assert research == {"duckdb_count": 12, "pandas_count": 12, "match": True, "suppressed": False}
@@ -731,7 +790,9 @@ def test_date_shifting_end_to_end_across_all_four_files(tmp_path: pathlib.Path) 
         assert len(plain_patients) == len(shift_patients) == 14
 
         offsets: dict[str, int] = {}
-        for (pid1, dob1, dod1), (pid2, dob2, dod2) in zip(plain_patients, shift_patients):
+        for (pid1, dob1, dod1), (pid2, dob2, dod2) in zip(
+            plain_patients, shift_patients, strict=True
+        ):
             assert pid1 == pid2
             offset = (dob2 - dob1).days
             assert offset != 0
@@ -742,42 +803,45 @@ def test_date_shifting_end_to_end_across_all_four_files(tmp_path: pathlib.Path) 
             else:
                 assert dod2 is None
 
-        # Verify identical per-patient offset across conditions, medications, and observations.
-        cond_pairs = zip(
-            db_plain.execute(
-                "SELECT patient_id, start, stop FROM conditions ORDER BY patient_id, encounter_id"
-            ).fetchall(),
-            db_shift.execute(
-                "SELECT patient_id, start, stop FROM conditions ORDER BY patient_id, encounter_id"
-            ).fetchall(),
-        )
-        for (pid1, s1, e1), (pid2, s2, e2) in cond_pairs:
-            assert pid1 == pid2
+        # Verify identical per-patient offset and matching keys/multiplicities across all tables.
+        plain_conds = db_plain.execute(
+            "SELECT patient_id, encounter_id, start, stop FROM conditions ORDER BY patient_id, encounter_id"
+        ).fetchall()
+        shift_conds = db_shift.execute(
+            "SELECT patient_id, encounter_id, start, stop FROM conditions ORDER BY patient_id, encounter_id"
+        ).fetchall()
+        assert len(plain_conds) == len(shift_conds) == 14
+        for (pid1, e1_id, s1, e1), (pid2, e2_id, s2, e2) in zip(
+            plain_conds, shift_conds, strict=True
+        ):
+            assert pid1 == pid2 and e1_id == e2_id
             assert (s2 - s1).days == offsets[pid1]
             assert (e2 - e1).days == offsets[pid1] if e1 is not None else e2 is None
 
-        med_pairs = zip(
-            db_plain.execute(
-                "SELECT patient_id, start, stop, age_at_start FROM medications ORDER BY patient_id, encounter_id"
-            ).fetchall(),
-            db_shift.execute(
-                "SELECT patient_id, start, stop, age_at_start FROM medications ORDER BY patient_id, encounter_id"
-            ).fetchall(),
-        )
-        for (pid1, s1, e1, age1), (pid2, s2, e2, age2) in med_pairs:
-            assert pid1 == pid2
+        plain_meds = db_plain.execute(
+            "SELECT patient_id, encounter_id, start, stop, age_at_start FROM medications ORDER BY patient_id, encounter_id"
+        ).fetchall()
+        shift_meds = db_shift.execute(
+            "SELECT patient_id, encounter_id, start, stop, age_at_start FROM medications ORDER BY patient_id, encounter_id"
+        ).fetchall()
+        assert len(plain_meds) == len(shift_meds) == 14
+        for (pid1, e1_id, s1, e1, age1), (pid2, e2_id, s2, e2, age2) in zip(
+            plain_meds, shift_meds, strict=True
+        ):
+            assert pid1 == pid2 and e1_id == e2_id
             assert (s2 - s1).days == offsets[pid1]
             assert (e2 - e1).days == offsets[pid1] if e1 is not None else e2 is None
             assert age1 == age2
 
-        obs_pairs = zip(
-            db_plain.execute(
-                "SELECT patient_id, date FROM observations ORDER BY patient_id, encounter_id"
-            ).fetchall(),
-            db_shift.execute(
-                "SELECT patient_id, date FROM observations ORDER BY patient_id, encounter_id"
-            ).fetchall(),
-        )
-        for (pid1, d1), (pid2, d2) in obs_pairs:
-            assert pid1 == pid2
+        plain_obs = db_plain.execute(
+            "SELECT patient_id, encounter_id, date FROM observations ORDER BY patient_id, encounter_id"
+        ).fetchall()
+        shift_obs = db_shift.execute(
+            "SELECT patient_id, encounter_id, date FROM observations ORDER BY patient_id, encounter_id"
+        ).fetchall()
+        assert len(plain_obs) == len(shift_obs) == 14
+        for (pid1, e1_id, d1), (pid2, e2_id, d2) in zip(
+            plain_obs, shift_obs, strict=True
+        ):
+            assert pid1 == pid2 and e1_id == e2_id
             assert (d2 - d1).days == offsets[pid1]
