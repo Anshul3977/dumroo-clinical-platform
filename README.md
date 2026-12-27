@@ -2,6 +2,8 @@
 
 Build a pseudonymized DuckDB research store from four synthetic Synthea CSVs. The research question counts distinct patients who were at least 18 on their first metformin date, had Diabetes (44054006) at any time and had HbA1c (4548-4) strictly above 5.7% on a later calendar day.
 
+Submission documents: [one-page write-up](WRITEUP.pdf) ([Markdown](WRITEUP.md)), [AI log](AI_LOG.md), and [adding a new query](ADDING_A_QUERY.md).
+
 ## Run locally
 
 Use Python 3.12+ and the supplied MITRE Coherent Data Set (CC BY 4.0) or generated synthetic tests only. Keep all inputs and outputs outside the checkout. The complete CLI requires the companion crosscheck, report and API modules.
